@@ -691,6 +691,8 @@ test("ERROR_CODES holds the codes of the whole tool once", () => {
             "SKIPPED_PARENT",
             "SOURCE_FOREIGN_KEY",
             "SOURCE_HOT_JOURNAL",
+            "SEQUENCE_OUT_OF_RANGE",
+            "SOURCE_ENCODING",
             "SOURCE_INTEGRITY",
             "SOURCE_WAL",
             "SOURCE_WITHOUT_ROWID",

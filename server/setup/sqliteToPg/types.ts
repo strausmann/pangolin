@@ -43,10 +43,12 @@ export const ERROR_CODES = [
     "PRIMARY_KEY_MISMATCH",
     "UNEXPECTED_UNIQUE",
     // source file and target database
+    "SOURCE_ENCODING",
     "SOURCE_WAL",
     "SOURCE_HOT_JOURNAL",
     "SOURCE_INTEGRITY",
     "SOURCE_WITHOUT_ROWID",
+    "SEQUENCE_OUT_OF_RANGE",
     "TARGET_NOT_EMPTY",
     "TARGET_NO_JOURNAL",
     // loss rule

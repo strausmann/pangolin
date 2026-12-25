@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type { Database } from "better-sqlite3";
 import type { Client } from "pg";
 import {
+    checkEncoding,
     checkHotJournal,
     checkIntegrity,
     checkJournalMode,
@@ -20,6 +21,16 @@ function codes(findings: Finding[]) {
         ...(column !== undefined && { column })
     }));
 }
+
+test("an encoding other than UTF-8 is SOURCE_ENCODING", () => {
+    const answering = (encoding: string) => source([{ encoding }]);
+    assert.deepEqual(checkEncoding(answering("UTF-8")), []);
+    for (const encoding of ["UTF-16le", "UTF-16be"]) {
+        assert.deepEqual(codes(checkEncoding(answering(encoding))), [
+            { code: "SOURCE_ENCODING", severity: "error", table: "" }
+        ]);
+    }
+});
 
 // Answers every statement and pragma with the given rows.
 function source(rows: unknown[] | Error): Database {

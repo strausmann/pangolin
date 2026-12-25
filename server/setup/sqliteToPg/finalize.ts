@@ -10,6 +10,7 @@ import {
     type Finding,
     type TableCopyPlan
 } from "./preflight";
+import type { Catalog } from "./types";
 
 // The code only: a PostgreSQL message can quote values. No cause either, a
 // caller might print it.
@@ -37,12 +38,24 @@ export function sequenceValue(
 
 const INT4_MAX = 2147483647n;
 
+function outOfRange(table: string, column: string): Finding {
+    return finding(
+        "SEQUENCE_OUT_OF_RANGE",
+        "error",
+        table,
+        `the SQLite high water mark of ${table}.${column} is above what an int4 column can hold`,
+        { column }
+    );
+}
+
 // setval rejects a mark that the column cannot hold, and resetSequences runs
 // only after the whole copy. So this is to be asked before the target is
-// touched. It looks at the planned tables only.
+// touched. target is the catalog of the live target, which names the sequence
+// columns of the tables that are not copied.
 export function checkHighWaterMarks(
     plans: TableCopyPlan[],
-    sqliteSequences: Map<string, bigint>
+    sqliteSequences: Map<string, bigint>,
+    target: Catalog
 ): Finding[] {
     const findings: Finding[] = [];
     for (const plan of plans) {
@@ -60,15 +73,19 @@ export function checkHighWaterMarks(
                 : undefined;
         for (const { name, kind } of alias ? [alias] : plan.columns) {
             if (kind === "int4") {
-                findings.push(
-                    finding(
-                        "SEQUENCE_OUT_OF_RANGE",
-                        "error",
-                        plan.table,
-                        `the SQLite high water mark of ${plan.table}.${name} is above what an int4 column can hold`,
-                        { column: name }
-                    )
-                );
+                findings.push(outOfRange(plan.table, name));
+            }
+        }
+    }
+    // the same tables resetSequences sets outside the plan
+    const planned = new Set(plans.map(({ table }) => table));
+    for (const [table, mark] of sqliteSequences) {
+        if (planned.has(table) || table === JOURNAL || mark <= INT4_MAX) {
+            continue;
+        }
+        for (const column of target.get(table)?.columns ?? []) {
+            if (column.autoIncrement && column.type === "integer") {
+                findings.push(outOfRange(table, column.name));
             }
         }
     }

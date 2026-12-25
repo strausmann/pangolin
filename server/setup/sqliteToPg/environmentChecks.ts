@@ -5,6 +5,22 @@ import type { Database } from "better-sqlite3";
 import type { Client } from "pg";
 import { finding, isIgnored, JOURNAL, type Finding } from "./preflight";
 
+// The copy hands the bytes of SQLite to PostgreSQL, which takes them as UTF-8.
+export function checkEncoding(db: Database): Finding[] {
+    const [row] = db.pragma("encoding") as { encoding: string }[];
+    if (row.encoding === "UTF-8") {
+        return [];
+    }
+    return [
+        finding(
+            "SOURCE_ENCODING",
+            "error",
+            "",
+            "the source is not stored as UTF-8"
+        )
+    ];
+}
+
 export function checkJournalMode(db: Database): Finding[] {
     const [row] = db.pragma("journal_mode") as { journal_mode: string }[];
     if (row.journal_mode.toLowerCase() !== "wal") {

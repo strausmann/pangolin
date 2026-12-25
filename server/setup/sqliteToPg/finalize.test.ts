@@ -10,6 +10,7 @@ import {
     truncateTarget
 } from "./finalize";
 import type { TableCopyPlan } from "./preflight";
+import type { TableMeta } from "./types";
 
 function plan(
     table: string,
@@ -394,7 +395,11 @@ function typed(
 
 test("a high water mark beyond int4 is an error before the copy", () => {
     const plans = [typed("a", { id: "int4", other: "int4" }, ["id"])];
-    const findings = checkHighWaterMarks(plans, new Map([["a", 2147483648n]]));
+    const findings = checkHighWaterMarks(
+        plans,
+        new Map([["a", 2147483648n]]),
+        new Map()
+    );
     assert.equal(findings.length, 1);
     const [{ code, severity, table, column, message }] = findings;
     assert.deepEqual(
@@ -416,7 +421,7 @@ test("a high water mark that fits is no finding", () => {
         ["b", 9007199254740993n],
         ["skipped", 9007199254740993n]
     ]);
-    assert.deepEqual(checkHighWaterMarks(plans, marks), []);
+    assert.deepEqual(checkHighWaterMarks(plans, marks, new Map()), []);
 });
 
 // resetSequences gives every sequence column the mark then
@@ -427,11 +432,67 @@ test("every int4 column is checked when the primary key does not name one", () =
         ];
         const findings = checkHighWaterMarks(
             plans,
-            new Map([["a", 2147483648n]])
+            new Map([["a", 2147483648n]]),
+            new Map()
         );
         assert.deepEqual(
             findings.map(({ column }) => column),
             ["id", "other"]
         );
     }
+});
+
+// The sequence columns of the target, as introspectPg reports them.
+function targetTable(
+    name: string,
+    columns: [string, string, boolean][]
+): [string, TableMeta] {
+    return [
+        name,
+        {
+            name,
+            columns: columns.map(([column, type, autoIncrement]) => ({
+                name: column,
+                type,
+                autoIncrement,
+                notNull: true,
+                hasDefault: autoIncrement
+            })),
+            primaryKey: [],
+            uniques: [],
+            foreignKeys: []
+        }
+    ];
+}
+
+// resetSequences gives the mark of a table outside the plan to its sequences
+test("a mark beyond int4 of a table outside the plan is an error too", () => {
+    const catalog = new Map([
+        targetTable("skipped", [
+            ["id", "integer", true],
+            ["other", "integer", false]
+        ]),
+        targetTable("wide", [["id", "bigint", true]]),
+        targetTable("versionMigrations", [["id", "integer", true]])
+    ]);
+    const marks = new Map(
+        ["skipped", "wide", "versionMigrations", "userDomains"].map((table) => [
+            table,
+            2147483648n
+        ])
+    );
+    const findings = checkHighWaterMarks([], marks, catalog);
+    assert.deepEqual(
+        findings.map(({ code, severity, table, column }) => [
+            code,
+            severity,
+            table,
+            column
+        ]),
+        [["SEQUENCE_OUT_OF_RANGE", "error", "skipped", "id"]]
+    );
+    assert.deepEqual(
+        checkHighWaterMarks([], new Map([["skipped", 2147483647n]]), catalog),
+        []
+    );
 });

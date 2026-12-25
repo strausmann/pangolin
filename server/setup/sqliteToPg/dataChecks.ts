@@ -13,10 +13,17 @@ export type DataCheck = {
     // set for a check that looks at one row at a time, so that all of them
     // can share one scan per table
     scan?: { condition: string; kept?: string };
+    // named parameters of sql, condition and kept
+    params?: Params;
 };
+
+export type Params = Record<string, string>;
 
 // rows that a --drop-rows rule leaves out, by table
 export type Excluded = Map<string, Set<bigint>>;
+
+// The excluded rowids of a table as JSON text, undefined while there are none.
+export type RowidLists = (table: string) => string | undefined;
 
 type ForeignKey = TableCopyPlan["foreignKeys"][number];
 type Key = TableCopyPlan["uniques"][number];
@@ -46,15 +53,51 @@ function quoteText(value: string): string {
     return `'${value.replaceAll("'", "''")}'`;
 }
 
-// undefined while no row of the table is excluded
+// A list is large, so it is written once and every statement binds that string.
+export function rowidLists(excluded: Excluded): RowidLists {
+    const lists = new Map<string, string>();
+    return (table) => {
+        const rows = excluded.get(table);
+        if (!rows?.size) {
+            return undefined;
+        }
+        let list = lists.get(table);
+        if (list === undefined) {
+            list = `[${[...rows].join()}]`;
+            lists.set(table, list);
+        }
+        return list;
+    };
+}
+
+type Filter = { sql: string; params: Params };
+
+// the filter that leaves the excluded rows out, undefined if there are none
 function keptRows(
     rowid: string,
-    rows: Set<bigint> | undefined
-): string | undefined {
-    if (!rows?.size) {
+    name: string,
+    list: string | undefined
+): Filter | undefined {
+    if (list === undefined) {
         return undefined;
     }
-    return `${rowid} NOT IN (SELECT value FROM json_each('[${[...rows].join()}]'))`;
+    return {
+        sql: `${rowid} NOT IN (SELECT value FROM json_each(@${name}))`,
+        params: { [name]: list }
+    };
+}
+
+// undefined instead of an empty object: there is nothing to bind then
+export function mergeParams(
+    ...parts: (Params | undefined)[]
+): Params | undefined {
+    const params = Object.assign({}, ...parts) as Params;
+    return Object.keys(params).length ? params : undefined;
+}
+
+// the arguments of get() and all() for a statement with these parameters
+export function bindings(params: Params | undefined): Params[] {
+    return params ? [params] : [];
 }
 
 export function whereClause(...conditions: (string | undefined)[]): string {
@@ -109,7 +152,7 @@ function valueConditions(
 function orphanCondition(
     plan: TableCopyPlan,
     key: ForeignKey,
-    excluded: Excluded
+    parent: Filter | undefined
 ): string {
     const table = quoteIdent(plan.table);
     const kinds = new Map(plan.columns.map(({ name, kind }) => [name, kind]));
@@ -121,12 +164,11 @@ function orphanCondition(
                 : refs[index];
         return `"_parent".${quoteIdent(key.refColumns[index])} = ${value} COLLATE BINARY`;
     });
-    const kept = keptRows(`"_parent"._rowid_`, excluded.get(key.refTable));
     // as with MATCH SIMPLE, a key with a NULL column is not checked
     return [
         ...refs.map((ref) => `${ref} IS NOT NULL`),
         `NOT EXISTS (SELECT 1 FROM ${quoteIdent(key.refTable)} AS "_parent"` +
-            `${whereClause(...matches, kept)})`
+            `${whereClause(...matches, parent?.sql)})`
     ].join(" AND ");
 }
 
@@ -144,84 +186,120 @@ export function keysOf(plan: TableCopyPlan): Key[] {
 export function duplicateGroups(
     plan: TableCopyPlan,
     { columns, where }: Key,
-    excluded: Excluded
-): string {
+    lists: RowidLists
+): { sql: string; params?: Params } {
     const table = quoteIdent(plan.table);
     const refs = columns.map((name) => `${table}.${quoteIdent(name)}`);
+    const kept = keptRows(`${table}._rowid_`, "own", lists(plan.table));
     const conditions = whereClause(
-        keptRows(`${table}._rowid_`, excluded.get(plan.table)),
+        kept?.sql,
         ...refs.map((ref) => `${ref} IS NOT NULL`),
         // the predicate is qualified with the table name: no alias here
         where === undefined ? undefined : `(${where})`
     );
     const grouped = refs.map((ref) => `${ref} COLLATE BINARY`).join(", ");
-    return `FROM ${table}${conditions} GROUP BY ${grouped} HAVING count(*) > 1`;
+    return {
+        sql: `FROM ${table}${conditions} GROUP BY ${grouped} HAVING count(*) > 1`,
+        ...(kept && { params: kept.params })
+    };
 }
 
 // The violations SQLite itself finds, as rows of "_violation". "copied" tells
 // whether every column of the broken key is one that gets copied.
 export function sourceViolations(
     plan: TableCopyPlan,
-    excluded: Excluded
-): { from: string; kept?: string; copied: string } {
+    lists: RowidLists
+): { from: string; kept?: string; copied: string; params?: Params } {
     const table = quoteText(plan.table);
     const names = plan.columns.map(({ name }) => quoteText(name)).join(", ");
-    const kept = keptRows(`"_violation".rowid`, excluded.get(plan.table));
+    const kept = keptRows(`"_violation".rowid`, "own", lists(plan.table));
     return {
         from: `FROM pragma_foreign_key_check(${table}) AS "_violation"`,
-        ...(kept !== undefined && { kept }),
+        ...(kept && { kept: kept.sql, params: kept.params }),
         copied:
             `NOT EXISTS (SELECT 1 FROM pragma_foreign_key_list(${table}) AS "_key" ` +
             `WHERE "_key".id = "_violation".fkid AND "_key"."from" NOT IN (${names}))`
     };
 }
 
-// The checks of one table over the rows that are not excluded. plans is needed
-// to tell whether the parent of a foreign key is copied at all.
-export function tableChecks(
+// The checks of one table that look at single rows, over the rows that are not
+// excluded: all of them, or only those of one code. plans is needed to tell
+// whether the parent of a foreign key is copied at all.
+export function rowChecks(
     plan: TableCopyPlan,
     plans: TableCopyPlan[],
-    excluded: Excluded
+    lists: RowidLists,
+    only?: string
 ): DataCheck[] {
     const { table } = plan;
     const from = quoteIdent(table);
-    const kept = keptRows(`${from}._rowid_`, excluded.get(table));
+    const kept = keptRows(`${from}._rowid_`, "own", lists(table));
     const rowCheck = (
         code: string,
         column: string,
-        condition: string
-    ): DataCheck => ({
-        code,
-        table,
-        column,
-        sql: `SELECT count(*) AS n FROM ${from}${whereClause(kept, `(${condition})`)}`,
-        scan: { condition, ...(kept !== undefined && { kept }) }
-    });
+        condition: string,
+        parent?: Filter
+    ): DataCheck => {
+        const params = mergeParams(kept?.params, parent?.params);
+        return {
+            code,
+            table,
+            column,
+            sql: `SELECT count(*) AS n FROM ${from}${whereClause(kept?.sql, `(${condition})`)}`,
+            scan: { condition, ...(kept && { kept: kept.sql }) },
+            ...(params && { params })
+        };
+    };
+    const wanted = (code: string) => only === undefined || code === only;
 
     const values = plan.columns.flatMap((column) =>
-        valueConditions(column, `${from}.${quoteIdent(column.name)}`).map(
-            ([code, condition]) => rowCheck(code, column.name, condition)
-        )
+        valueConditions(column, `${from}.${quoteIdent(column.name)}`)
+            .filter(([code]) => wanted(code))
+            .map(([code, condition]) => rowCheck(code, column.name, condition))
     );
-    const orphans = plan.foreignKeys
-        .filter((key) => plans.some((other) => other.table === key.refTable))
-        .map((key) =>
-            rowCheck(
+    const orphans = (wanted("ORPHAN") ? plan.foreignKeys : []).flatMap(
+        (key) => {
+            // the position of the parent names its parameter
+            const at = plans.findIndex((other) => other.table === key.refTable);
+            if (at < 0) {
+                return [];
+            }
+            const parent = keptRows(
+                `"_parent"._rowid_`,
+                `parent_${at}`,
+                lists(key.refTable)
+            );
+            return rowCheck(
                 "ORPHAN",
                 key.columns.join(", "),
-                orphanCondition(plan, key, excluded)
-            )
-        );
-    const duplicates = keysOf(plan).map((key) => ({
-        code: "DUPLICATE_KEY",
-        table,
-        column: key.columns.join(", "),
-        // counts the rows too many, one row of each group stays
-        sql:
-            `SELECT coalesce(sum("size" - 1), 0) AS n FROM ` +
-            `(SELECT count(*) AS "size" ${duplicateGroups(plan, key, excluded)})`
-    }));
-    const violations = sourceViolations(plan, excluded);
+                orphanCondition(plan, key, parent),
+                parent
+            );
+        }
+    );
+    return [...values, ...orphans];
+}
+
+export function tableChecks(
+    plan: TableCopyPlan,
+    plans: TableCopyPlan[],
+    lists: RowidLists
+): DataCheck[] {
+    const { table } = plan;
+    const duplicates = keysOf(plan).map((key): DataCheck => {
+        const groups = duplicateGroups(plan, key, lists);
+        return {
+            code: "DUPLICATE_KEY",
+            table,
+            column: key.columns.join(", "),
+            // counts the rows too many, one row of each group stays
+            sql:
+                `SELECT coalesce(sum("size" - 1), 0) AS n FROM ` +
+                `(SELECT count(*) AS "size" ${groups.sql})`,
+            ...(groups.params && { params: groups.params })
+        };
+    });
+    const violations = sourceViolations(plan, lists);
     const source = {
         code: "SOURCE_FOREIGN_KEY",
         table,
@@ -229,13 +307,15 @@ export function tableChecks(
         sql:
             `SELECT count(DISTINCT CASE WHEN ${violations.copied} THEN "_violation".rowid END) AS n, ` +
             `count(DISTINCT CASE WHEN NOT ${violations.copied} THEN "_violation".rowid END) AS other ` +
-            `${violations.from}${whereClause(violations.kept)}`
+            `${violations.from}${whereClause(violations.kept)}`,
+        ...(violations.params && { params: violations.params })
     };
-    return [...values, ...orphans, ...duplicates, source];
+    return [...rowChecks(plan, plans, lists), ...duplicates, source];
 }
 
 export function buildDataChecks(plans: TableCopyPlan[]): DataCheck[] {
-    return plans.flatMap((plan) => tableChecks(plan, plans, new Map()));
+    const none = rowidLists(new Map());
+    return plans.flatMap((plan) => tableChecks(plan, plans, none));
 }
 
 // One statement per table for all checks that look at single rows.
@@ -258,7 +338,9 @@ function scanCounts(db: Database, checks: DataCheck[]): Map<DataCheck, number> {
                 `SELECT ${selected.join(", ")} ` +
                     `FROM ${quoteIdent(group[0].table)}${whereClause(group[0].scan!.kept)}`
             )
-            .get() as Record<string, number>;
+            .get(
+                ...bindings(mergeParams(...group.map((check) => check.params)))
+            ) as Record<string, number>;
         group.forEach((check, index) => counts.set(check, row[`n${index}`]));
     }
     return counts;
@@ -271,7 +353,10 @@ export function runDataChecks(db: Database, checks: DataCheck[]): Finding[] {
         const { code, table, column } = check;
         const row = check.scan
             ? { n: counts.get(check)!, other: 0 }
-            : (db.prepare(check.sql).get() as { n: number; other?: number });
+            : (db.prepare(check.sql).get(...bindings(check.params)) as {
+                  n: number;
+                  other?: number;
+              });
         const name = column === undefined ? table : `${table}.${column}`;
         const extra = column === undefined ? {} : { column };
         if (row.n > 0) {

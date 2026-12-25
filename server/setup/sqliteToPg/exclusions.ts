@@ -3,13 +3,19 @@
 // rowid that later statements filter out.
 import type { Database } from "better-sqlite3";
 import {
+    bindings,
     duplicateGroups,
     keysOf,
+    mergeParams,
+    rowChecks,
+    rowidLists,
     runDataChecks,
     sourceViolations,
     tableChecks,
     whereClause,
-    type Excluded
+    type Excluded,
+    type Params,
+    type RowidLists
 } from "./dataChecks";
 import { quoteIdent } from "./introspect";
 import { finding, type Finding, type TableCopyPlan } from "./preflight";
@@ -50,16 +56,17 @@ export function parseDropRule(value: string): DropRule {
 function duplicateRows(
     db: Database,
     plan: TableCopyPlan,
-    excluded: Excluded
+    lists: RowidLists
 ): bigint[] {
     const groupsOf = new Map<bigint, string[]>();
     keysOf(plan).forEach((key, index) => {
+        const { sql, params } = duplicateGroups(plan, key, lists);
         const groups = db
             .prepare(
                 `SELECT group_concat(${quoteIdent(plan.table)}._rowid_) AS ids ` +
-                    duplicateGroups(plan, key, excluded)
+                    sql
             )
-            .all() as { ids: string }[];
+            .all(...bindings(params)) as { ids: string }[];
         groups.forEach(({ ids }, group) => {
             for (const id of ids.split(",").map((text) => BigInt(text))) {
                 const seen = groupsOf.get(id) ?? [];
@@ -91,29 +98,33 @@ function rowsFor(
     plans: TableCopyPlan[],
     excluded: Excluded
 ): bigint[] {
+    const lists = rowidLists(excluded);
     if (code === "DUPLICATE_KEY") {
-        return duplicateRows(db, plan, excluded);
+        return duplicateRows(db, plan, lists);
     }
     let sql: string;
+    let params: Params | undefined;
     if (code === "SOURCE_FOREIGN_KEY") {
-        const { from, kept, copied } = sourceViolations(plan, excluded);
+        const violations = sourceViolations(plan, lists);
+        params = violations.params;
         sql =
             `SELECT DISTINCT CAST("_violation".rowid AS TEXT) AS id ` +
-            `${from}${whereClause(kept, copied)}`;
+            `${violations.from}${whereClause(violations.kept, violations.copied)}`;
     } else {
-        const scans = tableChecks(plan, plans, excluded)
-            .filter((check) => check.code === code)
-            .map((check) => check.scan!);
-        if (scans.length === 0) {
+        const checks = rowChecks(plan, plans, lists, code);
+        if (checks.length === 0) {
             return [];
         }
         const table = quoteIdent(plan.table);
-        const any = scans.map(({ condition }) => `(${condition})`).join(" OR ");
+        const any = checks
+            .map(({ scan }) => `(${scan!.condition})`)
+            .join(" OR ");
+        params = mergeParams(...checks.map((check) => check.params));
         sql =
             `SELECT CAST(${table}._rowid_ AS TEXT) AS id ` +
-            `FROM ${table}${whereClause(scans[0].kept, `(${any})`)}`;
+            `FROM ${table}${whereClause(checks[0].scan!.kept, `(${any})`)}`;
     }
-    const rows = db.prepare(sql).all() as { id: string }[];
+    const rows = db.prepare(sql).all(...bindings(params)) as { id: string }[];
     return rows.map(({ id }) => BigInt(id));
 }
 
@@ -130,13 +141,20 @@ export function resolveExclusions(
     findings: Finding[];
 } {
     const excluded: Excluded = new Map();
-    const counts = new Map<DropRule, number>(rules.map((rule) => [rule, 0]));
+    // a rule given twice is one rule
+    const counts = new Map<DropRule, number>(
+        [
+            ...new Map(
+                rules.map((rule) => [`${rule.table}:${rule.code}`, rule])
+            ).values()
+        ].map((rule) => [rule, 0])
+    );
 
     // One pass is enough: planCopy orders parents first and fails on a cycle
     // or a self reference, so nothing a table depends on changes after it.
     for (const plan of plans) {
         for (const code of DROP_CODES) {
-            const rule = rules.find(
+            const rule = [...counts.keys()].find(
                 (entry) => entry.table === plan.table && entry.code === code
             );
             if (!rule) {
@@ -153,9 +171,10 @@ export function resolveExclusions(
         }
     }
 
+    const lists = rowidLists(excluded);
     const findings = runDataChecks(
         db,
-        plans.flatMap((plan) => tableChecks(plan, plans, excluded))
+        plans.flatMap((plan) => tableChecks(plan, plans, lists))
     );
     const dropped: { table: string; code: string; rows: number }[] = [];
     for (const [{ table, code }, rows] of counts) {
@@ -170,15 +189,13 @@ export function resolveExclusions(
             );
         } else if (rows > 0) {
             dropped.push({ table, code, rows });
-        } else if (
-            !dropped.some((done) => done.table === table && done.code === code)
-        ) {
+        } else {
             findings.push(
                 finding(
                     "UNUSED_DROP_RULE",
                     "warning",
                     table,
-                    `--drop-rows ${table}:${code} matched no row`
+                    `--drop-rows ${table}:${code} excluded no further row`
                 )
             );
         }

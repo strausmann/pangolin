@@ -5,8 +5,10 @@ import { parseDropRule, resolveExclusions } from "./exclusions";
 import type { TableCopyPlan } from "./preflight";
 
 type FakeRow = {
-    // fails the value check
+    // fails the check of the boolean column
     bad?: boolean;
+    // fails the check of the integer column
+    badSize?: boolean;
     // id of the row it references in the parent table
     parent?: number;
     // rows with the same value in this key repeat it
@@ -20,19 +22,22 @@ function ids(list: string | undefined): Set<number> {
     return new Set(list ? (JSON.parse(list) as number[]) : []);
 }
 
-// Reads the excluded rows from the statement, the way SQLite would.
-function excludedRows(sql: string, rowid: string): Set<number> {
-    const start = `${rowid} NOT IN (SELECT value FROM json_each('`;
+type Params = Record<string, string>;
+
+// Reads the excluded rows of a statement and its parameters, as SQLite would.
+function excludedRows(sql: string, params: Params, rowid: string): Set<number> {
+    const start = `${rowid} NOT IN (SELECT value FROM json_each(@`;
     const at = sql.indexOf(start);
     if (at < 0) {
         return new Set();
     }
-    const rest = sql.slice(at + start.length);
-    return ids(rest.slice(0, rest.indexOf("'")));
+    const name = sql.slice(at + start.length).match(/^\w+/)![0];
+    assert.ok(params[name], `no value for @${name}`);
+    return ids(params[name]);
 }
 
 function database(world: World): Database {
-    function answer(sql: string): Record<string, unknown>[] {
+    function answer(sql: string, params: Params): Record<string, unknown>[] {
         const violation = sql.match(/pragma_foreign_key_check\('(\w+)'\)/);
         // the table of the statement, not the parent of an orphan subquery
         const name =
@@ -40,13 +45,14 @@ function database(world: World): Database {
         const { parent, rows } = world[name];
         const own = excludedRows(
             sql,
+            params,
             violation ? `"_violation".rowid` : `"${name}"._rowid_`
         );
         const left = Object.entries(rows)
             .map(([id, row]) => ({ id: Number(id), ...row }))
             .filter((row) => !own.has(row.id));
         const orphan = (row: FakeRow) => {
-            const gone = excludedRows(sql, `"_parent"._rowid_`);
+            const gone = excludedRows(sql, params, `"_parent"._rowid_`);
             return (
                 row.parent !== undefined &&
                 (!world[parent!].rows[row.parent] || gone.has(row.parent))
@@ -54,7 +60,8 @@ function database(world: World): Database {
         };
         const matches = (condition: string, row: FakeRow) =>
             (condition.includes("NOT EXISTS") && orphan(row)) ||
-            (condition.includes("typeof") && row.bad === true);
+            (condition.includes("NOT IN (0, 1)") && row.bad === true) ||
+            (condition.includes("NOT BETWEEN") && row.badSize === true);
 
         if (violation) {
             const found = left.filter((row) => row.violates);
@@ -104,15 +111,20 @@ function database(world: World): Database {
     }
     return {
         prepare: (sql: string) => ({
-            all: () => answer(sql),
-            get: () => answer(sql)[0]
+            all: (params: Params = {}) => answer(sql, params),
+            get: (params: Params = {}) => answer(sql, params)[0]
         })
     } as unknown as Database;
 }
 
 function plan(
     table: string,
-    extra: { parent?: string; flag?: boolean; keys?: number } = {}
+    extra: {
+        parent?: string;
+        flag?: boolean;
+        size?: boolean;
+        keys?: number;
+    } = {}
 ): TableCopyPlan {
     const keys = Array.from({ length: extra.keys ?? 0 }, (_, i) => `k${i}`);
     return {
@@ -120,6 +132,9 @@ function plan(
         columns: [
             ...(extra.flag
                 ? [{ name: "flag", kind: "bool" as const, notNull: false }]
+                : []),
+            ...(extra.size
+                ? [{ name: "size", kind: "int4" as const, notNull: false }]
                 : []),
             ...(extra.parent
                 ? [{ name: "parentId", kind: "int4" as const, notNull: false }]
@@ -204,6 +219,36 @@ test("a rule excludes exactly the rows of its code", () => {
         { table: "orgs", code: "BAD_BOOLEAN", rows: 2 }
     ]);
     assert.deepEqual(result.findings, []);
+});
+
+test("an ORPHAN rule leaves a row with a bad value", () => {
+    const world: World = {
+        orgs: { rows: { 2: {} } },
+        sites: {
+            parent: "orgs",
+            rows: { 10: { parent: 9 }, 20: { parent: 2, bad: true } }
+        }
+    };
+    const result = resolveExclusions(
+        database(world),
+        [plan("orgs"), plan("sites", { parent: "orgs", flag: true })],
+        rules("sites:ORPHAN")
+    );
+    assert.deepEqual(excluded(result), { sites: [10n] });
+    assert.deepEqual(summary(result), ["error sites BAD_BOOLEAN 1"]);
+});
+
+test("a rule for one value code leaves the rows of another", () => {
+    const world: World = {
+        t: { rows: { 1: { bad: true }, 2: { badSize: true }, 3: {} } }
+    };
+    const result = resolveExclusions(
+        database(world),
+        [plan("t", { flag: true, size: true })],
+        rules("t:BAD_BOOLEAN")
+    );
+    assert.deepEqual(excluded(result), { t: [1n] });
+    assert.deepEqual(summary(result), ["error t BAD_INT4 1"]);
 });
 
 test("dropping a parent reports its children as ORPHAN", () => {
@@ -345,6 +390,31 @@ test("unmatched rule is a warning", () => {
         "error targets ORPHAN 1",
         "warning orgs UNUSED_DROP_RULE "
     ]);
+});
+
+test("a rule whose rows are already excluded says so", () => {
+    const world = family();
+    world.sites.rows[30] = { parent: 9, violates: true };
+    const result = resolveExclusions(
+        database(world),
+        plans,
+        rules("sites:ORPHAN", "sites:SOURCE_FOREIGN_KEY")
+    );
+    assert.equal(
+        result.findings.at(-1)!.message,
+        "--drop-rows sites:SOURCE_FOREIGN_KEY excluded no further row"
+    );
+});
+
+test("a rule given twice counts once", () => {
+    const result = resolveExclusions(
+        database(family()),
+        plans,
+        rules("orgs:ORPHAN", "orgs:ORPHAN", "nope:ORPHAN", "nope:ORPHAN")
+    );
+    const codes = result.findings.map(({ code }) => code);
+    assert.equal(codes.filter((c) => c === "UNUSED_DROP_RULE").length, 1);
+    assert.equal(codes.filter((c) => c === "UNKNOWN_OPTION_NAME").length, 1);
 });
 
 test("a rule for a table that is not copied is an error", () => {

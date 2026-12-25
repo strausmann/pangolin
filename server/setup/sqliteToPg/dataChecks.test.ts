@@ -1,7 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Database } from "better-sqlite3";
-import { buildDataChecks, runDataChecks, type DataCheck } from "./dataChecks";
+import {
+    buildDataChecks,
+    rowidLists,
+    runDataChecks,
+    tableChecks,
+    type DataCheck
+} from "./dataChecks";
 import type { TableCopyPlan } from "./preflight";
 import type { ColumnKind } from "./types";
 
@@ -230,6 +236,54 @@ function database(answer: (sql: string) => Record<string, unknown>): Database {
         prepare: (sql: string) => ({ get: () => answer(sql) })
     } as unknown as Database;
 }
+
+test("excluded rowids are bound, never written into a statement", () => {
+    const lists = rowidLists(
+        new Map([
+            ["parent", new Set([111111n])],
+            ["child", new Set([222222n])]
+        ])
+    );
+    const checks = [
+        ...tableChecks(family[0], family, lists),
+        ...tableChecks(family[1], family, lists)
+    ];
+    for (const check of checks) {
+        assert.doesNotMatch(check.sql, /111111|222222/);
+        assert.doesNotMatch(check.scan?.condition ?? "", /111111|222222/);
+        assert.doesNotMatch(check.scan?.kept ?? "", /111111|222222/);
+    }
+    const orphan = only(checks, "ORPHAN");
+    hasText(
+        orphan.sql,
+        `"child"._rowid_ NOT IN (SELECT value FROM json_each(@own))`
+    );
+    hasText(
+        orphan.sql,
+        `"_parent"._rowid_ NOT IN (SELECT value FROM json_each(@parent_0))`
+    );
+    assert.deepEqual(orphan.params, { own: "[222222]", parent_0: "[111111]" });
+});
+
+test("a shared scan and a single statement get their parameters", () => {
+    const lists = rowidLists(new Map([["t", new Set([7n])]]));
+    const plans = [plan("t", [column("a", "bool")], { primaryKey: ["a"] })];
+    const bound: unknown[][] = [];
+    const db = {
+        prepare: () => ({
+            get: (...args: unknown[]) => {
+                bound.push(args);
+                return { n: 0, n0: 0, other: 0 };
+            }
+        })
+    } as unknown as Database;
+    runDataChecks(db, tableChecks(plans[0], plans, lists));
+    assert.deepEqual(bound, [
+        [{ own: "[7]" }],
+        [{ own: "[7]" }],
+        [{ own: "[7]" }]
+    ]);
+});
 
 test("row checks of one table share a single scan", () => {
     const statements: string[] = [];

@@ -70,6 +70,19 @@ test("BAD_REAL accepts integers and reals", () => {
     hasText(sql, `typeof("t"."c") NOT IN ('null', 'integer', 'real')`);
 });
 
+test("BAD_REAL covers overflow and underflow of a PostgreSQL real", () => {
+    const { sql } = valueCheck("BAD_REAL", column("c", "real"));
+    hasText(sql, `"t"."c" >= 3.402823567797335e+38`);
+    hasText(sql, `"t"."c" <= -3.402823567797335e+38`);
+    // zero is fine, anything else that close to it rounds to zero
+    hasText(
+        sql,
+        `("t"."c" <> 0 AND "t"."c" > -7.006492321624085e-46 AND "t"."c" < 7.006492321624085e-46)`
+    );
+    // abs() would fail on the smallest integer
+    assert.doesNotMatch(sql, /abs\(/);
+});
+
 test("BAD_TEXT looks for blobs", () => {
     const { sql } = valueCheck("BAD_TEXT", column("c", "text"));
     hasText(sql, `typeof("t"."c") = 'blob'`);

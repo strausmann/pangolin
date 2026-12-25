@@ -25,7 +25,7 @@ const PROBLEMS: Record<string, string> = {
     BAD_BOOLEAN: "a value that is not 0 or 1",
     BAD_INT4: "a value that is not a 32 bit integer",
     BAD_INT8: "a value that is not an integer",
-    BAD_REAL: "a value that is not a number",
+    BAD_REAL: "a value that is not a number a real column can hold",
     BAD_TEXT: "a blob",
     NUL_CHARACTER: "a zero character",
     TOO_LONG: "a text that is too long",
@@ -34,6 +34,13 @@ const PROBLEMS: Record<string, string> = {
     ORPHAN: "rows without a parent row",
     SOURCE_FOREIGN_KEY: "rows that break a foreign key of the source"
 };
+
+// The range of a PostgreSQL real, measured against PostgreSQL 18.7 on the way
+// the copy takes: SQLite writes a number into JSON with 15 digits, and that
+// text is what PostgreSQL rounds. From REAL_OVERFLOW on it rounds to infinity,
+// below REAL_UNDERFLOW (but not zero) to zero, and both are errors.
+const REAL_OVERFLOW = 3.402823567797335e38;
+const REAL_UNDERFLOW = 7.006492321624085e-46;
 
 function quoteText(value: string): string {
     return `'${value.replaceAll("'", "''")}'`;
@@ -77,7 +84,9 @@ function valueConditions(
     } else if (kind === "real") {
         conditions.push([
             "BAD_REAL",
-            `${type} NOT IN ('null', 'integer', 'real')`
+            `${type} NOT IN ('null', 'integer', 'real')` +
+                ` OR ${ref} >= ${REAL_OVERFLOW} OR ${ref} <= -${REAL_OVERFLOW}` +
+                ` OR (${ref} <> 0 AND ${ref} > -${REAL_UNDERFLOW} AND ${ref} < ${REAL_UNDERFLOW})`
         ]);
     } else {
         conditions.push(

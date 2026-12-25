@@ -4,7 +4,12 @@
 // No value of a row leaves this file in an error or a log line.
 import type { Client } from "pg";
 import { quoteIdent } from "./introspect";
-import { JOURNAL, type TableCopyPlan } from "./preflight";
+import {
+    finding,
+    JOURNAL,
+    type Finding,
+    type TableCopyPlan
+} from "./preflight";
 
 // The code only: a PostgreSQL message can quote values. No cause either, a
 // caller might print it.
@@ -28,6 +33,46 @@ export function sequenceValue(
         value = sqliteSeq;
     }
     return value > 0n ? value : null;
+}
+
+const INT4_MAX = 2147483647n;
+
+// setval rejects a mark that the column cannot hold, and resetSequences runs
+// only after the whole copy. So this is to be asked before the target is
+// touched. It looks at the planned tables only.
+export function checkHighWaterMarks(
+    plans: TableCopyPlan[],
+    sqliteSequences: Map<string, bigint>
+): Finding[] {
+    const findings: Finding[] = [];
+    for (const plan of plans) {
+        const mark = sqliteSequences.get(plan.table);
+        if (mark === undefined || mark <= INT4_MAX) {
+            continue;
+        }
+        // the columns resetSequences may give the mark to
+        const [key, ...rest] = plan.primaryKey;
+        const alias =
+            rest.length === 0
+                ? plan.columns.find(
+                      ({ name, kind }) => name === key && kind !== "text"
+                  )
+                : undefined;
+        for (const { name, kind } of alias ? [alias] : plan.columns) {
+            if (kind === "int4") {
+                findings.push(
+                    finding(
+                        "SEQUENCE_OUT_OF_RANGE",
+                        "error",
+                        plan.table,
+                        `the SQLite high water mark of ${plan.table}.${name} is above what an int4 column can hold`,
+                        { column: name }
+                    )
+                );
+            }
+        }
+    }
+    return findings;
 }
 
 // Tables outside the given ones that TRUNCATE ... CASCADE would empty with
@@ -94,13 +139,14 @@ export async function truncateTarget(
     }
 }
 
-async function resetTable(
+type Sequence = { column: string; sequence: string };
+
+async function plannedSequences(
     client: Client,
-    plan: TableCopyPlan,
-    mark: bigint | undefined
-): Promise<number> {
+    plan: TableCopyPlan
+): Promise<Sequence[]> {
     const table = quoteIdent(plan.table);
-    const sequences: { column: string; sequence: string }[] = [];
+    const sequences: Sequence[] = [];
     for (const { name } of plan.columns) {
         // the first argument is parsed as SQL, the second one is not
         const result = await client.query(
@@ -112,22 +158,47 @@ async function resetTable(
             sequences.push({ column: name, sequence });
         }
     }
-    // SQLite counts for the rowid alias, which the plan does not name. It is the
-    // primary key if that is one column with a sequence. Otherwise every
-    // sequence gets the mark: too high does no harm, too low hands out an id
-    // again.
-    const [key, ...rest] = plan.primaryKey;
-    const alias =
-        rest.length === 0 && sequences.some(({ column }) => column === key)
-            ? key
-            : undefined;
+    return sequences;
+}
 
+// For a table without a plan. None if the target does not have it.
+async function targetSequences(
+    client: Client,
+    table: string
+): Promise<Sequence[]> {
+    const name = quoteIdent(table);
+    const exists = await client.query(
+        `SELECT to_regclass($1) IS NOT NULL AS "found"`,
+        [name]
+    );
+    if (!exists.rows[0].found) {
+        return [];
+    }
+    const result = await client.query(
+        `SELECT attname::text AS "column",
+                pg_get_serial_sequence($1, attname::text) AS "sequence"
+         FROM pg_attribute
+         WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped
+         ORDER BY attnum`,
+        [name]
+    );
+    return result.rows.filter(({ sequence }) => sequence !== null);
+}
+
+// Only the alias column gets the mark, all of them if alias is undefined.
+async function setSequences(
+    client: Client,
+    table: string,
+    sequences: Sequence[],
+    mark: bigint | undefined,
+    alias?: string
+): Promise<number> {
     let count = 0;
     for (const { column, sequence } of sequences) {
         try {
             // as text, so that a large value is not rounded on the way
             const result = await client.query(
-                `SELECT max(${quoteIdent(column)})::text AS "max" FROM ${table}`
+                `SELECT max(${quoteIdent(column)})::text AS "max" FROM ${quoteIdent(table)}`
             );
             const max = result.rows[0].max;
             const value = sequenceValue(
@@ -142,10 +213,7 @@ async function resetTable(
                 count++;
             }
         } catch (error) {
-            throw failure(
-                `reset of the sequence of ${plan.table}.${column}`,
-                error
-            );
+            throw failure(`reset of the sequence of ${table}.${column}`, error);
         }
     }
     return count;
@@ -160,11 +228,32 @@ export async function resetSequences(
 ): Promise<number> {
     let count = 0;
     for (const plan of plans) {
-        count += await resetTable(
+        const sequences = await plannedSequences(client, plan);
+        // SQLite counts for the rowid alias, which the plan does not name. It
+        // is the primary key if that is one column with a sequence. Otherwise
+        // every sequence gets the mark: too high does no harm, too low hands
+        // out an id again.
+        const [key, ...rest] = plan.primaryKey;
+        const alias =
+            rest.length === 0 && sequences.some(({ column }) => column === key)
+                ? key
+                : undefined;
+        count += await setSequences(
             client,
-            plan,
-            sqliteSequences.get(plan.table)
+            plan.table,
+            sequences,
+            sqliteSequences.get(plan.table),
+            alias
         );
+    }
+    // A table that is not copied, a skipped log for example, needs its mark
+    // too: readers such as a log stream cursor keep the last id they saw.
+    const planned = new Set(plans.map(({ table }) => table));
+    for (const [table, mark] of sqliteSequences) {
+        if (!planned.has(table) && table !== JOURNAL) {
+            const sequences = await targetSequences(client, table);
+            count += await setSequences(client, table, sequences, mark);
+        }
     }
     return count;
 }

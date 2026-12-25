@@ -4,6 +4,7 @@ import { inspect } from "node:util";
 import type { Client } from "pg";
 import {
     analyzeTarget,
+    checkHighWaterMarks,
     resetSequences,
     sequenceValue,
     truncateTarget
@@ -33,12 +34,19 @@ type Call = { sql: string; values: unknown[] };
 type Fake = {
     // "table.column" of every column that has a sequence, with its maximum
     sequences?: Record<string, string | null>;
+    // tables in the target that are not part of the plan
+    existing?: string[];
     // tables outside the plan that CASCADE would reach, and if they hold rows
     reached?: Record<string, boolean>;
     fail?: (sql: string) => unknown;
 };
 
-function target({ sequences = {}, reached = {}, fail }: Fake = {}) {
+function target({
+    sequences = {},
+    existing = [],
+    reached = {},
+    fail
+}: Fake = {}) {
     const calls: Call[] = [];
     const client = {
         query: async (sql: string, values: unknown[] = []) => {
@@ -46,6 +54,20 @@ function target({ sequences = {}, reached = {}, fail }: Fake = {}) {
             const error = fail?.(sql);
             if (error) {
                 throw error;
+            }
+            if (sql.includes("to_regclass($1) IS NOT NULL")) {
+                const name = String(values[0]).replaceAll('"', "");
+                return { rows: [{ found: existing.includes(name) }] };
+            }
+            if (sql.includes("pg_attribute")) {
+                const name = String(values[0]).replaceAll('"', "");
+                const rows = Object.keys(sequences)
+                    .filter((key) => key.startsWith(`${name}.`))
+                    .map((key) => ({
+                        column: key.slice(name.length + 1),
+                        sequence: `public.${key}`
+                    }));
+                return { rows };
             }
             if (sql.includes("pg_get_serial_sequence")) {
                 const [table, column] = values as string[];
@@ -277,4 +299,139 @@ test("analyzeTarget analyzes the current database and does not vacuum", async ()
         calls.map(({ sql }) => sql),
         ["ANALYZE"]
     );
+});
+
+test("a truncate or analyze failure names the action and the code only", async () => {
+    const cases: [string, (client: Client) => Promise<void>, RegExp][] = [
+        [
+            "TRUNCATE",
+            (client) => truncateTarget(client, [plan("orgs", ["orgId"])]),
+            /emptying the target failed \(code 55P03\)/
+        ],
+        ["ANALYZE", analyzeTarget, /ANALYZE failed \(code 55P03\)/]
+    ];
+    for (const [statement, run, expected] of cases) {
+        const { client } = target({
+            fail: (sql) =>
+                sql.startsWith(statement) && {
+                    code: "55P03",
+                    message: "SECRET",
+                    detail: "SECRET"
+                }
+        });
+        await assert.rejects(run(client), (error: Error) => {
+            assert.match(error.message, expected);
+            assert.equal(error.cause, undefined);
+            assert.doesNotMatch(inspect(error), /SECRET/);
+            return true;
+        });
+    }
+});
+
+// A skipped table starts empty, but readers such as a log stream cursor keep
+// the last id they saw.
+test("resetSequences applies the mark to a table outside the plan", async () => {
+    const { client, set } = target({
+        existing: ["requestAuditLog"],
+        sequences: { "requestAuditLog.id": null }
+    });
+    const count = await resetSequences(
+        client,
+        [],
+        new Map([["requestAuditLog", 500000n]])
+    );
+    assert.equal(count, 1);
+    assert.deepEqual(set(), [["public.requestAuditLog.id", "500000"]]);
+});
+
+test("resetSequences skips a marked table that the target does not have", async () => {
+    const { client, calls } = target({ sequences: { "userDomains.id": "1" } });
+    assert.equal(
+        await resetSequences(client, [], new Map([["userDomains", 7n]])),
+        0
+    );
+    assert.deepEqual(
+        calls.map(({ values }) => values),
+        [['"userDomains"']]
+    );
+});
+
+test("resetSequences handles a planned table once and leaves the journal alone", async () => {
+    const { client, set, calls } = target({
+        existing: ["a", "versionMigrations"],
+        sequences: { "a.id": "4", "versionMigrations.id": "1" }
+    });
+    await resetSequences(
+        client,
+        [plan("a", ["id"])],
+        new Map([
+            ["a", 9n],
+            ["versionMigrations", 9n]
+        ])
+    );
+    assert.deepEqual(set(), [["public.a.id", "9"]]);
+    assert.ok(
+        calls.every(({ sql }) => !sql.includes("versionMigrations")),
+        "no statement reads the journal"
+    );
+    assert.ok(calls.every(({ values }) => !String(values).includes("version")));
+});
+
+function typed(
+    table: string,
+    kinds: Record<string, "int4" | "int8" | "text">,
+    primaryKey: string[]
+): TableCopyPlan {
+    return {
+        ...plan(table, Object.keys(kinds), primaryKey),
+        columns: Object.entries(kinds).map(([name, kind]) => ({
+            name,
+            kind,
+            notNull: false
+        }))
+    };
+}
+
+test("a high water mark beyond int4 is an error before the copy", () => {
+    const plans = [typed("a", { id: "int4", other: "int4" }, ["id"])];
+    const findings = checkHighWaterMarks(plans, new Map([["a", 2147483648n]]));
+    assert.equal(findings.length, 1);
+    const [{ code, severity, table, column, message }] = findings;
+    assert.deepEqual(
+        [code, severity, table, column],
+        ["SEQUENCE_OUT_OF_RANGE", "error", "a", "id"]
+    );
+    assert.match(message, /a\.id/);
+    assert.doesNotMatch(message, /2147483648/);
+});
+
+test("a high water mark that fits is no finding", () => {
+    const plans = [
+        typed("a", { id: "int4" }, ["id"]),
+        typed("b", { id: "int8", other: "int4" }, ["id"]),
+        typed("c", { id: "int4" }, ["id"])
+    ];
+    const marks = new Map([
+        ["a", 2147483647n],
+        ["b", 9007199254740993n],
+        ["skipped", 9007199254740993n]
+    ]);
+    assert.deepEqual(checkHighWaterMarks(plans, marks), []);
+});
+
+// resetSequences gives every sequence column the mark then
+test("every int4 column is checked when the primary key does not name one", () => {
+    for (const primaryKey of [[], ["id", "other"], ["name"]]) {
+        const plans = [
+            typed("a", { name: "text", id: "int4", other: "int4" }, primaryKey)
+        ];
+        const findings = checkHighWaterMarks(
+            plans,
+            new Map([["a", 2147483648n]])
+        );
+        assert.deepEqual(
+            findings.map(({ column }) => column),
+            ["id", "other"]
+        );
+    }
 });

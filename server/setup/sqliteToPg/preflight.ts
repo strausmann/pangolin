@@ -178,6 +178,26 @@ function checkUniques(expected: TableMeta, live: TableMeta): Finding[] {
     return [...unexpected, ...missing];
 }
 
+// Something the schema does not know. The target has to be made freshly by the
+// same version, so there it stops the run. An old source may carry leftovers.
+function extra(
+    code: "EXTRA_TABLE" | "EXTRA_COLUMN",
+    dialect: Dialect,
+    table: string,
+    message: string,
+    details?: { column: string }
+): Finding {
+    return dialect === "pg"
+        ? finding(
+              code,
+              "error",
+              table,
+              `${message}: the target has to be made freshly by dist/migrations.mjs of the same version`,
+              details
+          )
+        : finding(code, "warning", table, message, details);
+}
+
 function checkTable(
     expected: TableMeta,
     live: TableMeta,
@@ -205,9 +225,9 @@ function checkTable(
     }
     for (const column of others.keys()) {
         findings.push(
-            finding(
+            extra(
                 "EXTRA_COLUMN",
-                "warning",
+                dialect,
                 table,
                 `column ${table}.${column} is not part of the schema`,
                 { column }
@@ -258,9 +278,9 @@ export function checkSchema(
     for (const name of live.keys()) {
         if (!expected.has(name) && !isIgnored(name)) {
             findings.push(
-                finding(
+                extra(
                     "EXTRA_TABLE",
-                    "warning",
+                    dialect,
                     name,
                     `table ${name} is not part of the schema`
                 )

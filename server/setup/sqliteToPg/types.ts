@@ -33,7 +33,8 @@ export type Catalog = Map<string, TableMeta>;
 
 export type ColumnKind = "bool" | "int4" | "int8" | "real" | "text";
 
-// Every code that can stop a migration. Warning-only codes are not listed.
+// Every code that can stop a migration before it writes. Not listed are the
+// warning-only codes and COUNT_MISMATCH, which is found after the copy.
 export const ERROR_CODES = [
     // schema fingerprint
     "MISSING_TABLE",
@@ -42,6 +43,9 @@ export const ERROR_CODES = [
     "NOT_NULL_MISMATCH",
     "PRIMARY_KEY_MISMATCH",
     "UNEXPECTED_UNIQUE",
+    // errors in the PostgreSQL target, warnings in the SQLite source
+    "EXTRA_TABLE",
+    "EXTRA_COLUMN",
     // source file and target database
     "SOURCE_ENCODING",
     "SOURCE_WAL",
@@ -51,6 +55,7 @@ export const ERROR_CODES = [
     "SEQUENCE_OUT_OF_RANGE",
     "TARGET_NOT_EMPTY",
     "TARGET_NO_JOURNAL",
+    "TRUNCATE_BLOCKED",
     // loss rule
     "DATA_LOSS",
     "SKIPPED_PARENT",

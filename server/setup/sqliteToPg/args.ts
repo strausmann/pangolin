@@ -16,8 +16,9 @@ export const HELP = `Copies the data of a Pangolin SQLite database into PostgreS
 
 Usage: node dist/migrate-sqlite-to-pg.mjs --sqlite <file> [options]
 
-The target has to carry the schema of the same Pangolin version already (run
-dist/migrations.mjs against it first). Stop Pangolin before you start.
+The target has to be freshly made by the same Pangolin version: run
+dist/migrations.mjs against an empty database first. Tables or columns beyond
+that schema stop the run. Stop Pangolin before you start.
 
   --sqlite <file>         SQLite database, opened read only (required)
   --pg <url>              PostgreSQL connection string. It shows up in the

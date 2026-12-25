@@ -156,6 +156,26 @@ test("extra live tables and columns are warnings", () => {
     ]);
 });
 
+test("extra tables and columns in the pg target are errors", () => {
+    const findings = checkSchema(
+        catalog(drizzlePg("a", "id")),
+        catalog(live("a", "id", "old"), live("legacy", "id")),
+        "pg"
+    );
+    assert.deepEqual(
+        codes(findings).filter(({ code }) => code.startsWith("EXTRA_")),
+        [
+            {
+                code: "EXTRA_COLUMN",
+                severity: "error",
+                table: "a",
+                column: "old"
+            },
+            { code: "EXTRA_TABLE", severity: "error", table: "legacy" }
+        ]
+    );
+});
+
 test("the journal and sqlite bookkeeping tables are never compared", () => {
     const names = [
         "versionMigrations",
@@ -681,6 +701,8 @@ test("ERROR_CODES holds the codes of the whole tool once", () => {
             "BAD_TEXT",
             "DATA_LOSS",
             "DUPLICATE_KEY",
+            "EXTRA_COLUMN",
+            "EXTRA_TABLE",
             "MISSING_COLUMN",
             "MISSING_TABLE",
             "NOT_NULL_MISMATCH",
@@ -699,6 +721,7 @@ test("ERROR_CODES holds the codes of the whole tool once", () => {
             "TARGET_NOT_EMPTY",
             "TARGET_NO_JOURNAL",
             "TOO_LONG",
+            "TRUNCATE_BLOCKED",
             "TYPE_MISMATCH",
             "UNEXPECTED_UNIQUE",
             "UNKNOWN_OPTION_NAME"

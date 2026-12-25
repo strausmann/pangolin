@@ -22,6 +22,7 @@ import { resolveExclusions } from "./exclusions";
 import {
     analyzeTarget,
     checkHighWaterMarks,
+    checkTruncateReach,
     resetSequences,
     truncateTarget
 } from "./finalize";
@@ -70,8 +71,28 @@ type Run = {
     err(text: string): void;
     // what is being done, for the error message
     step: string;
+    // how far the run got, for what it says when it does not finish
+    stage: keyof typeof OUTCOMES;
+    signal: AbortSignal;
     findings: Finding[];
 };
+
+const OUTCOMES = {
+    checking: "nothing was written",
+    untouched: "nothing was written, the target is unchanged",
+    partial: "the target is incomplete, run again with --truncate",
+    copied: "all rows were copied, but the verification did not finish"
+};
+
+// Lets a signal that arrived during a long synchronous call take effect. Two
+// turns, because the first setImmediate may run before the event loop has
+// looked for signals again.
+async function pause(signal: AbortSignal): Promise<void> {
+    await new Promise<void>((resolve) =>
+        setImmediate(() => setImmediate(resolve))
+    );
+    signal.throwIfAborted();
+}
 
 type Checked = {
     plans: TableCopyPlan[];
@@ -85,21 +106,29 @@ function hasError(findings: Finding[]): boolean {
     return findings.some(({ severity }) => severity === "error");
 }
 
-// Rows in a table that is not copied survive --truncate, so say so.
+// Rows in a table that is not copied survive --truncate, so say so. blocked
+// names the tables that already have their own error for this.
 function targetFindings(
     counts: Map<string, number>,
     plans: TableCopyPlan[],
-    truncate: boolean
+    truncate: boolean,
+    blocked: Set<string | undefined>
 ): Finding[] {
     const planned = new Set(plans.map(({ table }) => table));
-    return checkTargetEmpty(counts, truncate).map((entry) =>
-        truncate && !planned.has(entry.table)
-            ? {
-                  ...entry,
-                  message: `target table ${entry.table} holds ${entry.count} rows, it is not part of the copy and keeps them`
-              }
-            : entry
-    );
+    return checkTargetEmpty(counts, truncate)
+        .filter(({ table }) => !blocked.has(table))
+        .map((entry) => {
+            if (planned.has(entry.table!)) {
+                return entry;
+            }
+            const rows = `target table ${entry.table} holds ${entry.count} rows, it is not part of the copy`;
+            return {
+                ...entry,
+                message: truncate
+                    ? `${rows} and keeps them`
+                    : `${rows}: empty it by hand, or run with --truncate, which keeps its rows`
+            };
+        });
 }
 
 // Reads only. Fills run.findings and returns nothing if the schemas are too
@@ -117,6 +146,7 @@ async function check(
         ...checkJournalMode(db),
         ...checkIntegrity(db)
     );
+    await pause(run.signal);
     const sqliteLive = introspectSqlite(db);
     const pgLive = await introspectPg(client);
     const copied = [...sqliteLive.keys()].filter(
@@ -142,6 +172,7 @@ async function check(
     run.step = "checking the data";
     run.out("checking the data");
     const { rowCounts, nonNullCounts } = readSourceCounts(db, sqliteLive);
+    await pause(run.signal);
     const planned = planCopy({
         pgExpected,
         pgLive,
@@ -155,6 +186,7 @@ async function check(
     findings.push(...planned.findings);
     const { plans } = planned;
     const exclusions = resolveExclusions(db, plans, options.dropRows);
+    await pause(run.signal);
     const sequences = readSqliteSequences(db);
     findings.push(
         ...exclusions.findings,
@@ -171,7 +203,18 @@ async function check(
     );
     run.step = "counting the target rows";
     const counts = await readTargetCounts(client, pgLive);
-    findings.push(...targetFindings(counts, plans, options.truncate));
+    const reach = options.truncate
+        ? await checkTruncateReach(client, plans)
+        : [];
+    findings.push(
+        ...reach,
+        ...targetFindings(
+            counts,
+            plans,
+            options.truncate,
+            new Set(reach.map(({ table }) => table))
+        )
+    );
     return {
         plans,
         excluded: exclusions.excluded,
@@ -205,10 +248,9 @@ async function migrate(
     run: Run,
     db: Database,
     client: Client,
-    checked: Checked,
-    signal: AbortSignal
+    checked: Checked
 ): Promise<number> {
-    const { options } = run;
+    const { options, signal } = run;
     const { plans, excluded, rowCounts, sequences, pgLive } = checked;
     // signals arrive while a query is awaited and take effect here
     const proceed = (step: string) => {
@@ -216,13 +258,17 @@ async function migrate(
         run.step = step;
     };
 
+    run.stage = "untouched";
     if (options.truncate) {
         proceed("emptying the target");
         await truncateTarget(client, plans);
+        run.stage = "partial";
     }
     const inserted = new Map<string, number>();
+    let empty = 0;
     for (const plan of plans) {
         proceed(`copying ${plan.table}`);
+        run.stage = "partial";
         const started = Date.now();
         const rows = await copyTable(
             db,
@@ -233,11 +279,17 @@ async function migrate(
             signal
         );
         inserted.set(plan.table, rows);
+        if (rows === 0 && rowCounts.get(plan.table) === 0) {
+            empty++;
+            continue;
+        }
         const seconds = ((Date.now() - started) / 1000).toFixed(1);
         run.out(`${plan.table}: ${rows} rows in ${seconds} s`);
     }
+    run.out(`${empty} tables are empty, nothing to copy`);
     proceed("moving the sequences");
     const moved = await resetSequences(client, plans, sequences);
+    run.stage = "copied";
     run.out(`${moved} sequences moved`);
     proceed("refreshing the statistics");
     await analyzeTarget(client);
@@ -247,7 +299,6 @@ async function migrate(
         client,
         new Map(plans.map(({ table }) => [table, pgLive.get(table)!]))
     );
-    signal.throwIfAborted();
     const rows = plans.map(({ table }) => ({
         table,
         source: rowCounts.get(table)!,
@@ -280,7 +331,9 @@ function describe(error: unknown, step: string): string {
     const { code, message } = (error ?? {}) as Error & { code?: unknown };
     // whatever a connection error says may quote the connection string
     if (step === CONNECTING) {
-        return `cannot connect to PostgreSQL (code ${typeof code === "string" ? code : "unknown"})`;
+        return typeof code === "string"
+            ? `cannot connect to PostgreSQL (code ${code})`
+            : "cannot connect to PostgreSQL: check host, port, user and password; percent-encode special characters in the URL";
     }
     if (typeof code === "string") {
         // names both tables and nothing else
@@ -300,35 +353,19 @@ function describe(error: unknown, step: string): string {
 
 const SIGNALS = ["SIGINT", "SIGTERM"] as const;
 
-// Runs the writing part with the signals turned into an abort. A second signal
-// acts as usual.
-async function interruptible(
-    run: Run,
-    write: (signal: AbortSignal) => Promise<number>
-): Promise<number> {
-    const controller = new AbortController();
+// Turns the signals into an abort, from the start of a run: as PID 1 of a
+// container the process would ignore them otherwise. A second signal acts as
+// usual.
+function listen(controller: AbortController): () => void {
     const listeners = SIGNALS.map((name) => {
         const listener = () => controller.abort(name);
         process.once(name, listener);
         return { name, listener };
     });
-    try {
-        return await write(controller.signal);
-    } catch (error) {
-        const { aborted, reason } = controller.signal;
-        const rerun = "the target is incomplete, run again with --truncate";
-        if (aborted) {
-            run.err(`interrupted by ${reason}: ${rerun}`);
-        } else {
-            run.err(`error: ${describe(error, run.step)}`);
-            run.err(rerun);
-        }
-        return 3;
-    } finally {
+    return () =>
         listeners.forEach(({ name, listener }) =>
             process.removeListener(name, listener)
         );
-    }
 }
 
 export async function runMigration(
@@ -338,11 +375,14 @@ export async function runMigration(
     // should a message ever quote it, through an option value for example
     const redact = (text: string) =>
         text.replaceAll(options.pgUrl, "<connection string>");
+    const controller = new AbortController();
     const run: Run = {
         options,
         out: (text) => console.log(redact(text)),
         err: (text) => console.error(redact(text)),
         step: "checking the source file",
+        stage: "checking",
+        signal: controller.signal,
         findings: []
     };
     // errors first, all of them; then the end of a run that may not write
@@ -357,6 +397,7 @@ export async function runMigration(
 
     let db: Database | undefined;
     let client: Client | undefined;
+    const unlisten = listen(controller);
     try {
         // before the file is opened, which may try to recover it
         run.findings.push(...checkHotJournal(options.sqlitePath));
@@ -374,6 +415,7 @@ export async function runMigration(
         await client.query("SET statement_timeout = 0");
 
         const checked = await check(run, db, client);
+        await pause(run.signal);
         if (!checked || hasError(run.findings)) {
             return refuse();
         }
@@ -385,15 +427,17 @@ export async function runMigration(
             run.out("dry run: nothing was written");
             return 0;
         }
-        const source = db;
-        const target = client;
-        return await interruptible(run, (signal) =>
-            migrate(run, source, target, checked, signal)
-        );
+        return await migrate(run, db, client, checked);
     } catch (error) {
-        // what was found before the failure is still worth reading
-        if (run.findings.length > 0) {
+        // what was found before the failure is still worth reading; while
+        // writing it has been printed already
+        if (run.stage === "checking" && run.findings.length > 0) {
             run.out(formatFindings(run.findings));
+        }
+        const outcome = OUTCOMES[run.stage];
+        if (run.signal.aborted) {
+            run.err(`interrupted by ${run.signal.reason}: ${outcome}`);
+            return 3;
         }
         const missing =
             run.step === "checking the source file" &&
@@ -401,8 +445,12 @@ export async function runMigration(
         run.err(
             `error: ${missing ? "the source file does not exist" : describe(error, run.step)}`
         );
+        if (run.stage !== "checking") {
+            run.err(outcome);
+        }
         return 3;
     } finally {
+        unlisten();
         // a failing close does not change how the run ended
         try {
             db?.close();

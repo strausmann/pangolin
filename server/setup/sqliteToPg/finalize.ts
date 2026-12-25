@@ -125,6 +125,34 @@ async function reachedWithRows(
     return names;
 }
 
+// The planned tables, quoted, as TRUNCATE names them.
+function truncated(plans: TableCopyPlan[]): string[] {
+    return plans
+        .filter(({ table }) => table !== JOURNAL)
+        .map(({ table }) => quoteIdent(table));
+}
+
+// Asked during the checks, so that a run with --truncate which would be refused
+// by truncateTarget ends before anything is written.
+export async function checkTruncateReach(
+    client: Client,
+    plans: TableCopyPlan[]
+): Promise<Finding[]> {
+    const tables = truncated(plans);
+    if (tables.length === 0) {
+        return [];
+    }
+    return (await reachedWithRows(client, tables)).map((name) =>
+        finding(
+            "TRUNCATE_BLOCKED",
+            "error",
+            name.replace(/^"|"$/g, ""),
+            `${name} holds rows, is not part of the copy and references a table that --truncate empties: ` +
+                `empty it by hand (TRUNCATE TABLE ${name})`
+        )
+    );
+}
+
 // One statement, so that foreign keys between the tables do not matter. CASCADE
 // is needed because an empty table that is not planned, a skipped log table for
 // example, may reference a planned one.
@@ -132,9 +160,7 @@ export async function truncateTarget(
     client: Client,
     plans: TableCopyPlan[]
 ): Promise<void> {
-    const tables = plans
-        .filter(({ table }) => table !== JOURNAL)
-        .map(({ table }) => quoteIdent(table));
+    const tables = truncated(plans);
     if (tables.length === 0) {
         return;
     }

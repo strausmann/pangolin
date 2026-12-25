@@ -64,6 +64,10 @@ type World = {
     // what the INSERT really leaves in the target, if not what it reports
     lost?: number;
     onInsert?: () => void;
+    // called while the source runs its integrity check
+    onIntegrity?: () => void;
+    // tables that TRUNCATE ... CASCADE would reach, quoted as regclass does
+    reached?: string[];
     connectError?: unknown;
     queryError?: (sql: string) => unknown;
     closeError?: boolean;
@@ -95,6 +99,9 @@ function fakes(world: World) {
                 journal_mode: [{ journal_mode: "delete" }],
                 integrity_check: [{ integrity_check: "ok" }]
             };
+            if (name === "integrity_check") {
+                world.onIntegrity?.();
+            }
             return answers[name];
         },
         prepare(sql: string) {
@@ -173,7 +180,7 @@ function fakes(world: World) {
 
     const tables = [...pgCatalog.values()];
     const client = {
-        async query(sql: string, values?: unknown[]) {
+        async query(sql: string) {
             statements.push(sql);
             const failure = world.queryError?.(sql);
             if (failure) {
@@ -258,7 +265,15 @@ function fakes(world: World) {
             if (sql.includes("to_regclass($1) IS NOT NULL")) {
                 return answer([{ found: false }]);
             }
-            void values;
+            if (sql.startsWith("WITH RECURSIVE")) {
+                return answer((world.reached ?? []).map((name) => ({ name })));
+            }
+            const existing = sql.match(
+                /SELECT EXISTS \(SELECT 1 FROM "(\w+)"\)/
+            );
+            if (existing) {
+                return answer([{ found: !!world.target[existing[1]] }]);
+            }
             return answer([]);
         },
         async end() {
@@ -642,15 +657,17 @@ test("a failing close does not change the exit code", async (t) => {
     assert.equal(await runMigration(options, fakes(world).deps), 0);
 });
 
+// the test runner listens too and would end the run
+function isolate(t: TestContext, signal: "SIGINT" | "SIGTERM") {
+    const others = process.listeners(signal);
+    process.removeAllListeners(signal);
+    t.after(() => others.forEach((listener) => process.on(signal, listener)));
+}
+
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
     test(`${signal} stops after the current batch with exit code 3`, async (t) => {
         const lines = capture(t);
-        // the test runner listens too and would end the run
-        const others = process.listeners(signal);
-        process.removeAllListeners(signal);
-        t.after(() =>
-            others.forEach((listener) => process.on(signal, listener))
-        );
+        isolate(t, signal);
 
         const world: World = {
             source: { orgs: 3, domains: 2 },
@@ -673,3 +690,166 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
         assert.equal(process.listenerCount(signal), 0);
     });
 }
+
+test("--truncate that would reach a table outside the copy stops in the checks", async (t) => {
+    const lines = capture(t);
+    for (const dryRun of [false, true]) {
+        lines.length = 0;
+        const world: World = {
+            source: { orgs: 3 },
+            target: { orgs: 3, requestAuditLog: 5 },
+            reached: ['"requestAuditLog"']
+        };
+        const { deps, statements } = fakes(world);
+        const code = await runMigration(
+            {
+                ...options,
+                truncate: true,
+                dryRun,
+                skipTables: ["requestAuditLog"]
+            },
+            deps
+        );
+        const output = lines.join("\n");
+        assert.equal(code, 2, output);
+        assert.deepEqual(writes(statements), []);
+        assert.match(
+            output,
+            /error +TRUNCATE_BLOCKED.*"requestAuditLog".*empty it by hand/
+        );
+        assert.doesNotMatch(output, /keeps them/);
+        assert.doesNotMatch(output, /incomplete/);
+    }
+});
+
+test("a non empty target table outside the copy is not helped by --truncate", async (t) => {
+    const lines = capture(t);
+    const world: World = {
+        source: {},
+        target: { orgs: 1, clientPostureSnapshots: 2 }
+    };
+    const { deps } = fakes(world);
+    assert.equal(await runMigration(options, deps), 2);
+    const output = lines.join("\n");
+    assert.match(output, /orgs holds 1 rows \(--truncate\)/);
+    assert.match(
+        output,
+        /clientPostureSnapshots holds 2 rows.*not part of the copy.*by hand.*keeps/
+    );
+    assert.doesNotMatch(output, /clientPostureSnapshots holds 2 rows \(--/);
+});
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    // a real signal: it is only seen if the run gives the event loop a turn
+    test(`${signal} during a check ends the run before any write`, async (t) => {
+        const lines = capture(t);
+        isolate(t, signal);
+        const world: World = {
+            source: { orgs: 3 },
+            target: { orgs: 3 },
+            onIntegrity: () => process.kill(process.pid, signal)
+        };
+        const { deps, statements } = fakes(world);
+        const code = await runMigration({ ...options, truncate: true }, deps);
+        assert.equal(code, 3, lines.join("\n"));
+        assert.deepEqual(writes(statements), []);
+        assert.match(
+            lines.join("\n"),
+            new RegExp(`interrupted by ${signal}: nothing was written`)
+        );
+        assert.equal(process.listenerCount(signal), 0);
+    });
+}
+
+test("a signal during the last read ends the run before the first write", async (t) => {
+    const lines = capture(t);
+    isolate(t, "SIGTERM");
+    let sent = false;
+    const world: World = {
+        source: { orgs: 3 },
+        target: { orgs: 3 },
+        queryError: (sql) => {
+            if (!sent && sql.includes("count(*)::text")) {
+                sent = true;
+                process.kill(process.pid, "SIGTERM");
+            }
+            return undefined;
+        }
+    };
+    const { deps, statements } = fakes(world);
+    assert.equal(await runMigration({ ...options, truncate: true }, deps), 3);
+    assert.deepEqual(writes(statements), []);
+    assert.match(lines.join("\n"), /SIGTERM: nothing was written/);
+});
+
+test("a failing first truncate says that the target is unchanged", async (t) => {
+    const lines = capture(t);
+    const world: World = {
+        source: { orgs: 1 },
+        target: { orgs: 1 },
+        queryError: (sql) =>
+            sql.startsWith("TRUNCATE") &&
+            Object.assign(new Error("x"), { code: "55P03" })
+    };
+    const { deps } = fakes(world);
+    assert.equal(await runMigration({ ...options, truncate: true }, deps), 3);
+    const output = lines.join("\n");
+    assert.match(output, /55P03/);
+    assert.match(output, /the target is unchanged/);
+    assert.doesNotMatch(output, /incomplete/);
+});
+
+test("a failure or a signal after the sequences says that the rows are copied", async (t) => {
+    const lines = capture(t);
+    isolate(t, "SIGINT");
+    const hooks: ((sql: string) => unknown)[] = [
+        (sql) =>
+            sql === "ANALYZE" &&
+            Object.assign(new Error("x"), { code: "55P03" }),
+        (sql) => {
+            if (sql === "ANALYZE") {
+                process.emit("SIGINT");
+            }
+            return undefined;
+        }
+    ];
+    for (const queryError of hooks) {
+        lines.length = 0;
+        const { deps } = fakes({
+            source: { orgs: 1 },
+            target: {},
+            queryError
+        });
+        assert.equal(await runMigration(options, deps), 3);
+        const output = lines.join("\n");
+        assert.match(
+            output,
+            /all rows were copied, but the verification did not finish/
+        );
+        assert.doesNotMatch(output, /incomplete/);
+    }
+});
+
+test("a connection error without a code gives a hint", async (t) => {
+    const lines = capture(t);
+    const { deps } = fakes({
+        source: {},
+        target: {},
+        connectError: new Error(`bad ${pgUrl}`)
+    });
+    assert.equal(await runMigration(options, deps), 3);
+    assert.match(
+        lines.join("\n"),
+        /cannot connect.*check host, port, user and password; percent-encode special characters in the URL/
+    );
+});
+
+test("empty tables are summed up in one line", async (t) => {
+    const lines = capture(t);
+    const { deps } = fakes({ source: { orgs: 3 }, target: {} });
+    assert.equal(await runMigration(options, deps), 0);
+    const output = lines.join("\n");
+    assert.match(output, /orgs: 3 rows in/);
+    assert.match(output, /^\d+ tables are empty, nothing to copy$/m);
+    assert.doesNotMatch(output, /: 0 rows in/);
+});

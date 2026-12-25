@@ -145,6 +145,19 @@ test("copyTable pages after the last rowid of the batch before", async () => {
     );
 });
 
+// LIMIT 0 would copy nothing and report success, a negative one has no limit
+test("copyTable rejects a batch size that is not a positive integer", async () => {
+    for (const batchSize of [0, -1, 1.5, NaN]) {
+        const { db } = source(batches);
+        const { client, statements } = target();
+        await assert.rejects(
+            copyTable(db, client, plan, batchSize, new Set()),
+            /batch size/
+        );
+        assert.deepEqual(statements, []);
+    }
+});
+
 test("copyTable commits once per batch and returns the row count", async () => {
     const { db } = source(batches);
     const { client, statements } = target();

@@ -123,6 +123,10 @@ export async function copyTable(
     batchSize: number,
     excluded: Set<bigint>
 ): Promise<number> {
+    // LIMIT 0 would copy nothing and report success, a negative one has no limit
+    if (!Number.isInteger(batchSize) || batchSize < 1) {
+        throw new Error("the batch size must be a positive integer");
+    }
     const prepare = ({ first, next }: Pages) => ({
         first: db.prepare(first).safeIntegers(),
         next: db.prepare(next).safeIntegers()

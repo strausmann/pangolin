@@ -1,0 +1,86 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import type { Finding } from "./preflight";
+import { buildReport, formatFindings } from "./report";
+
+const row = (
+    table: string,
+    source: number,
+    dropped: number,
+    target: number
+) => ({ table, source, dropped, target });
+
+test("any count mismatch makes the report fail", () => {
+    for (const target of [9, 11, 0]) {
+        const report = buildReport(
+            [row("orgs", 3, 0, 3), row("sites", 10, 0, target)],
+            []
+        );
+        assert.equal(report.ok, false);
+        assert.match(report.text, /sites .*MISMATCH, expected 10/);
+        assert.doesNotMatch(report.text, /orgs .*MISMATCH/);
+        assert.match(report.text, /1 of 2 tables do not match/);
+    }
+});
+
+test("report counts dropped rows and accepts target = source - dropped", () => {
+    const report = buildReport(
+        [row("sites", 10, 3, 7), row("empty", 0, 0, 0)],
+        []
+    );
+    assert.equal(report.ok, true);
+    assert.match(report.text, /sites +10 +3 +7 +ok/);
+    assert.match(report.text, /all 2 tables match \(1 of them empty\)/);
+    assert.equal(buildReport([row("sites", 10, 3, 10)], []).ok, false);
+});
+
+const finding = (
+    code: string,
+    severity: Finding["severity"],
+    message: string
+): Finding => ({ code, severity, table: "t", message });
+
+test("report lists skipped tables and columns", () => {
+    const report = buildReport(
+        [row("sites", 1, 0, 1)],
+        [
+            finding("SKIPPED_LOG", "warning", "requestAuditLog is skipped"),
+            finding("SOURCE_ONLY_TABLE", "warning", "userDomains is empty"),
+            finding("DATA_LOSS", "warning", "sites.networkId holds 2 values"),
+            finding("DROPPED_ROWS", "warning", "sites: 1 rows left out"),
+            finding("SOURCE_NEWER", "warning", "newer version")
+        ]
+    );
+    assert.equal(report.ok, true);
+    for (const text of [
+        "requestAuditLog is skipped",
+        "userDomains is empty",
+        "sites.networkId holds 2 values",
+        "sites: 1 rows left out"
+    ]) {
+        assert.ok(report.text.includes(text), text);
+    }
+    assert.ok(!report.text.includes("newer version"));
+});
+
+test("an error finding makes the report fail although the counts match", () => {
+    const report = buildReport(
+        [row("sites", 1, 0, 1)],
+        [finding("COUNT_MISMATCH", "error", "sites: 0 rows inserted")]
+    );
+    assert.equal(report.ok, false);
+    assert.match(report.text, /sites: 0 rows inserted/);
+});
+
+test("findings are listed errors first", () => {
+    const lines = formatFindings([
+        finding("A", "warning", "first"),
+        finding("B", "error", "second"),
+        finding("C", "warning", "third"),
+        finding("D", "error", "fourth")
+    ]).split("\n");
+    assert.deepEqual(
+        lines.map((line) => line.trim().split(/ +/).slice(0, 2).join(" ")),
+        ["error B", "error D", "warning A", "warning C"]
+    );
+});

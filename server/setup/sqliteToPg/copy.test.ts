@@ -1,0 +1,291 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { inspect } from "node:util";
+import type { Database } from "better-sqlite3";
+import type { Client } from "pg";
+import {
+    buildInsertSql,
+    buildSelectSql,
+    copyTable,
+    describePgError
+} from "./copy";
+import type { TableCopyPlan } from "./preflight";
+
+const plan: TableCopyPlan = {
+    table: "resources",
+    columns: [
+        { name: "resourceId", kind: "int4", notNull: true },
+        { name: "we\"ird'name", kind: "text", notNull: false }
+    ],
+    primaryKey: ["resourceId"],
+    uniques: [],
+    foreignKeys: []
+};
+
+type Batch = {
+    rows: number;
+    first: bigint;
+    last: bigint;
+    json: string | Buffer;
+};
+
+// Answers the sizing statement and the JSON statement from the given batches.
+function source(batches: Batch[]) {
+    const calls: { sql: string; parameters: unknown[] }[] = [];
+    let current = 0;
+    const db = {
+        prepare: (sql: string) => {
+            const statement = {
+                safeIntegers: () => statement,
+                get: (...parameters: unknown[]) => {
+                    calls.push({ sql, parameters });
+                    if (sql.includes("json_group_array")) {
+                        return {
+                            json: Buffer.from(batches[current++].json as string)
+                        };
+                    }
+                    const batch = batches[current];
+                    return batch
+                        ? {
+                              rows: BigInt(batch.rows),
+                              first: batch.first,
+                              last: batch.last
+                          }
+                        : { rows: 0n, first: null, last: null };
+                }
+            };
+            return statement;
+        }
+    } as unknown as Database;
+    return { db, calls };
+}
+
+function target(fail: (sql: string, values?: unknown[]) => unknown = () => 0) {
+    const statements: string[] = [];
+    const client = {
+        query: async (sql: string, values?: unknown[]) => {
+            statements.push(sql.startsWith("INSERT") ? String(values) : sql);
+            const error = fail(sql, values);
+            if (error) {
+                throw error;
+            }
+            return { rows: [] };
+        }
+    } as unknown as Client;
+    return { client, statements };
+}
+
+const batches: Batch[] = [
+    { rows: 2, first: 1n, last: 2n, json: "[1]" },
+    { rows: 1, first: 9007199254740993n, last: 9007199254740993n, json: "[2]" }
+];
+
+const pgError = {
+    code: "23505",
+    constraint: "resources_pkey",
+    message: "duplicate SECRET1",
+    detail: "Key (name)=(SECRET2) already exists.",
+    where: "JSON data: SECRET3"
+};
+
+test("insert lists columns explicitly on both sides", () => {
+    const columns = `"resourceId", "we""ird'name"`;
+    assert.equal(
+        buildInsertSql(plan),
+        `INSERT INTO "resources" (${columns}) SELECT ${columns} ` +
+            `FROM json_populate_recordset(NULL::"resources", $1::json)`
+    );
+});
+
+test("select pages by rowid without OFFSET", () => {
+    const { first, next } = buildSelectSql(plan);
+    for (const sql of [first, next]) {
+        assert.match(sql, /json_group_array\(json_object\(/);
+        assert.match(sql, /'we"ird''name', "we""ird'name"/);
+        assert.match(sql, /ORDER BY _rowid_ LIMIT \?/);
+        assert.doesNotMatch(sql, /OFFSET|SELECT \*/);
+    }
+    assert.doesNotMatch(first, /_rowid_ > \?/);
+    assert.match(next, /_rowid_ > \?/);
+});
+
+test("select filters excluded rowids", () => {
+    const { first, next } = buildSelectSql(plan);
+    for (const sql of [first, next]) {
+        assert.match(
+            sql,
+            /_rowid_ NOT IN \(SELECT value FROM json_each\(@excluded\)\)/
+        );
+    }
+});
+
+test("copyTable passes excluded rowids with every digit", async () => {
+    const { db, calls } = source(batches);
+    await copyTable(
+        db,
+        target().client,
+        plan,
+        2,
+        new Set([3n, 9007199254740995n])
+    );
+    for (const { parameters } of calls) {
+        assert.deepEqual(parameters.at(-1), {
+            excluded: "[3,9007199254740995]"
+        });
+    }
+});
+
+test("copyTable pages after the last rowid of the batch before", async () => {
+    const { db, calls } = source(batches);
+    await copyTable(db, target().client, plan, 5000, new Set());
+    // sizing by the batch size, then JSON by the rows that fit
+    assert.deepEqual(
+        calls.map(({ parameters }) => parameters.slice(0, -1)),
+        [[5000], [2], [2n, 5000], [2n, 1], [9007199254740993n, 5000]]
+    );
+});
+
+test("copyTable commits once per batch and returns the row count", async () => {
+    const { db } = source(batches);
+    const { client, statements } = target();
+    assert.equal(await copyTable(db, client, plan, 2, new Set()), 3);
+    assert.deepEqual(statements, [
+        "SET statement_timeout = 0",
+        "BEGIN",
+        "[1]",
+        "COMMIT",
+        "BEGIN",
+        "[2]",
+        "COMMIT"
+    ]);
+});
+
+test("copyTable rolls back the failing batch and rethrows", async () => {
+    const { db } = source(batches);
+    const { client, statements } = target(
+        (_sql, values) => values?.[0] === "[2]" && pgError
+    );
+    await assert.rejects(
+        copyTable(db, client, plan, 2, new Set()),
+        (error: Error) => {
+            assert.match(error.message, /resources/);
+            assert.match(error.message, /23505/);
+            assert.match(error.message, /9007199254740993/);
+            assert.equal(error.cause, undefined);
+            assert.doesNotMatch(inspect(error), /SECRET/);
+            return true;
+        }
+    );
+    assert.deepEqual(statements.slice(-3), ["BEGIN", "[2]", "ROLLBACK"]);
+});
+
+test("a failing rollback does not hide the first error", async () => {
+    const { db } = source(batches);
+    const { client } = target((sql, values) => {
+        if (sql === "ROLLBACK") {
+            return new Error("connection lost");
+        }
+        return values && pgError;
+    });
+    await assert.rejects(
+        copyTable(db, client, plan, 2, new Set()),
+        /23505.*resources_pkey/
+    );
+});
+
+test("a failure to build the JSON names table and rowids", async () => {
+    const { db } = source(batches);
+    const prepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+        const statement = prepare(sql);
+        if (sql.includes("json_group_array")) {
+            statement.get = () => {
+                throw Object.assign(new Error("SECRET"), {
+                    code: "SQLITE_TOOBIG"
+                });
+            };
+        }
+        return statement;
+    }) as Database["prepare"];
+    await assert.rejects(
+        copyTable(db, target().client, plan, 2, new Set()),
+        (error: Error) => {
+            assert.match(error.message, /resources.*1 to 2.*SQLITE_TOOBIG/);
+            assert.doesNotMatch(inspect(error), /SECRET/);
+            return true;
+        }
+    );
+});
+
+// One batch whose JSON statement returns the given bytes, whatever they are.
+function answering(json: Buffer): Database {
+    return source([{ ...batches[0], json }]).db;
+}
+
+test("the JSON leaves SQLite as bytes", () => {
+    const { first, next } = buildSelectSql(plan);
+    for (const sql of [first, next]) {
+        assert.match(
+            sql,
+            /^SELECT CAST\(json_group_array\(.* AS BLOB\) AS "json"/
+        );
+    }
+});
+
+test("invalid UTF-8 fails the batch before anything is written", async () => {
+    const json = Buffer.concat([
+        Buffer.from('[{"a":"SECRET'),
+        Buffer.from([0xc3, 0x28]),
+        Buffer.from('"}]')
+    ]);
+    const { client, statements } = target();
+    await assert.rejects(
+        copyTable(answering(json), client, plan, 2, new Set()),
+        (error: Error) => {
+            assert.match(error.message, /resources.*1 to 2.*INVALID_UTF8/);
+            assert.doesNotMatch(inspect(error), /SECRET/);
+            return true;
+        }
+    );
+    assert.ok(!statements.includes("BEGIN"));
+    assert.ok(!statements.some((statement) => statement.includes("SECRET")));
+});
+
+test("a replacement character of the source is copied", async () => {
+    const { client, statements } = target();
+    const json = '[{"a":"\uFFFD"}]';
+    await copyTable(answering(Buffer.from(json)), client, plan, 2, new Set());
+    assert.ok(statements.includes(json));
+});
+
+test("error description contains code, table and constraint", () => {
+    const text = describePgError(
+        { code: "23502", column: "name", constraint: "resources_name_check" },
+        "resources",
+        [1n, 9n]
+    );
+    for (const part of [
+        "resources",
+        "1 to 9",
+        "23502",
+        "column name",
+        "constraint resources_name_check"
+    ]) {
+        assert.ok(text.includes(part), part);
+    }
+});
+
+test("error description never contains row values", () => {
+    const text = describePgError(
+        {
+            code: "22P02",
+            message: 'invalid input syntax for type boolean: "SECRET1"',
+            detail: "Failing row contains (SECRET2)",
+            where: "JSON data: SECRET3"
+        },
+        "resources",
+        [1n, 9n]
+    );
+    assert.doesNotMatch(text, /SECRET/);
+    assert.doesNotMatch(describePgError("SECRET", "a", [1n, 1n]), /SECRET/);
+});

@@ -38,6 +38,19 @@ test("orders parents before children", () => {
     assert.deepEqual(topologicalOrder(catalog(...tables.reverse())), expected);
 });
 
+test("orders independent parents by name", () => {
+    assert.deepEqual(
+        topologicalOrder(
+            catalog(
+                table("alpha", "zulu", "bravo"),
+                table("zulu"),
+                table("bravo")
+            )
+        ),
+        ["bravo", "zulu", "alpha"]
+    );
+});
+
 test("throws and names the tables of a cycle", () => {
     assert.throws(
         () =>

@@ -2,7 +2,7 @@
 // only. Nothing but counts and row ids leaves the database: no finding carries
 // a value from a row.
 import type { Database } from "better-sqlite3";
-import { quoteIdent } from "./introspect";
+import { quoteIdent, quoteText } from "./introspect";
 import { finding, type Finding, type TableCopyPlan } from "./preflight";
 
 export type DataCheck = {
@@ -48,10 +48,6 @@ const PROBLEMS: Record<string, string> = {
 // below REAL_UNDERFLOW (but not zero) to zero, and both are errors.
 const REAL_OVERFLOW = 3.402823567797335e38;
 const REAL_UNDERFLOW = 7.006492321624085e-46;
-
-function quoteText(value: string): string {
-    return `'${value.replaceAll("'", "''")}'`;
-}
 
 // A list is large, so it is written once and every statement binds that string.
 export function rowidLists(excluded: Excluded): RowidLists {

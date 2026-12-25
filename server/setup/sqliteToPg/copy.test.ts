@@ -9,7 +9,9 @@ import {
     copyTable,
     describePgError
 } from "./copy";
+import { loadDrizzleCatalog } from "./catalog";
 import type { TableCopyPlan } from "./preflight";
+import { columnKinds } from "./typePairs";
 
 const plan: TableCopyPlan = {
     table: "resources",
@@ -30,10 +32,15 @@ type Batch = {
 };
 
 // Answers the sizing statement and the JSON statement from the given batches.
-function source(batches: Batch[]) {
+function source(batches: Batch[], log: string[] = []) {
     const calls: { sql: string; parameters: unknown[] }[] = [];
     let current = 0;
     const db = {
+        inTransaction: false,
+        exec: (sql: string) => {
+            log.push(`sqlite ${sql}`);
+            db.inTransaction = sql === "BEGIN";
+        },
         prepare: (sql: string) => {
             const statement = {
                 safeIntegers: () => statement,
@@ -56,12 +63,16 @@ function source(batches: Batch[]) {
             };
             return statement;
         }
-    } as unknown as Database;
-    return { db, calls };
+    };
+    return { db: db as unknown as Database, calls };
 }
 
-function target(fail: (sql: string, values?: unknown[]) => unknown = () => 0) {
-    const statements: string[] = [];
+// counts: the rowCount of each INSERT, by default what the batches hold
+function target(
+    fail: (sql: string, values?: unknown[]) => unknown = () => 0,
+    counts: number[] = [2, 1],
+    statements: string[] = []
+) {
     const client = {
         query: async (sql: string, values?: unknown[]) => {
             statements.push(sql.startsWith("INSERT") ? String(values) : sql);
@@ -69,7 +80,8 @@ function target(fail: (sql: string, values?: unknown[]) => unknown = () => 0) {
             if (error) {
                 throw error;
             }
-            return { rows: [] };
+            const insert = sql.startsWith("INSERT");
+            return { rows: [], rowCount: insert ? counts.shift() : null };
         }
     } as unknown as Client;
     return { client, statements };
@@ -129,9 +141,8 @@ test("copyTable passes excluded rowids with every digit", async () => {
         new Set([3n, 9007199254740995n])
     );
     for (const { parameters } of calls) {
-        assert.deepEqual(parameters.at(-1), {
-            excluded: "[3,9007199254740995]"
-        });
+        const named = parameters.at(-1) as { excluded: string };
+        assert.equal(named.excluded, "[3,9007199254740995]");
     }
 });
 
@@ -143,11 +154,18 @@ test("copyTable pages after the last rowid of the batch before", async () => {
         calls.map(({ parameters }) => parameters.slice(0, -1)),
         [[5000], [2], [2n, 5000], [2n, 1], [9007199254740993n, 5000]]
     );
+    // the JSON statement ends at the last rowid the sizing statement saw
+    assert.deepEqual(
+        [calls[1], calls[3]].map(
+            ({ parameters }) => (parameters.at(-1) as { last: bigint }).last
+        ),
+        [2n, 9007199254740993n]
+    );
 });
 
 // LIMIT 0 would copy nothing and report success, a negative one has no limit
 test("copyTable rejects a batch size that is not a positive integer", async () => {
-    for (const batchSize of [0, -1, 1.5, NaN]) {
+    for (const batchSize of [0, -1, 1.5, NaN, 2 ** 53]) {
         const { db } = source(batches);
         const { client, statements } = target();
         await assert.rejects(
@@ -269,6 +287,152 @@ test("a replacement character of the source is copied", async () => {
     const json = '[{"a":"\uFFFD"}]';
     await copyTable(answering(Buffer.from(json)), client, plan, 2, new Set());
     assert.ok(statements.includes(json));
+});
+
+test("the JSON statement is bounded by the last rowid of the batch", () => {
+    const { first, next } = buildSelectSql(plan);
+    for (const sql of [first, next]) {
+        assert.match(sql, /_rowid_ <= @last/);
+    }
+});
+
+test("the sizing statement pages, filters and bounds by bytes", async () => {
+    const { db, calls } = source(batches);
+    await copyTable(db, target().client, plan, 2, new Set());
+    const [first, , next] = calls.map(({ sql }) => sql);
+    for (const sql of [first, next]) {
+        assert.match(sql, /"copy:before" < 16777216$/);
+        assert.match(
+            sql,
+            /_rowid_ NOT IN \(SELECT value FROM json_each\(@excluded\)\)/
+        );
+        // a row of NULLs still costs its keys: 10 + 8 and 11 + 8 bytes
+        assert.match(sql, /, 37 \+ coalesce\(octet_length\("resourceId"\)/);
+    }
+    assert.doesNotMatch(first, /_rowid_ > \?/);
+    assert.match(next, /_rowid_ > \?/);
+});
+
+test("copyTable reads a table in one read transaction", async () => {
+    const log: string[] = [];
+    const { db } = source(batches, log);
+    const { client } = target(undefined, [2, 1], log);
+    await copyTable(db, client, plan, 2, new Set());
+    assert.equal(log[0], "SET statement_timeout = 0");
+    assert.equal(log[1], "sqlite BEGIN");
+    assert.equal(log.at(-1), "sqlite ROLLBACK");
+    assert.equal(log.filter((entry) => entry.startsWith("sqlite")).length, 2);
+});
+
+test("a failed batch ends the read transaction", async () => {
+    const log: string[] = [];
+    const { db } = source(batches, log);
+    const { client } = target((_sql, values) => values && pgError);
+    await assert.rejects(copyTable(db, client, plan, 2, new Set()));
+    assert.equal(log.at(-1), "sqlite ROLLBACK");
+});
+
+test("a transaction of the caller is left open", async () => {
+    const log: string[] = [];
+    const { db } = source(batches, log);
+    Object.assign(db, { inTransaction: true });
+    await copyTable(db, target().client, plan, 2, new Set());
+    assert.ok(!log.some((entry) => entry.startsWith("sqlite")));
+});
+
+test("copyTable fails a batch that inserts fewer rows than it read", async () => {
+    const { db } = source(batches);
+    const { client, statements } = target(undefined, [1]);
+    await assert.rejects(
+        copyTable(db, client, plan, 2, new Set()),
+        /resources.*1 to 2.*ROW_COUNT_MISMATCH.*phase insert/
+    );
+    assert.deepEqual(statements.slice(1), ["BEGIN", "[1]", "ROLLBACK"]);
+});
+
+test("a failure during insert or commit names its phase", async () => {
+    for (const [phase, statement] of [
+        ["insert", "INSERT"],
+        ["commit", "COMMIT"]
+    ]) {
+        const { db } = source(batches);
+        const { client } = target(
+            (sql) => sql.startsWith(statement) && pgError
+        );
+        await assert.rejects(
+            copyTable(db, client, plan, 2, new Set()),
+            (error: Error) => {
+                assert.match(error.message, new RegExp(`phase ${phase}`));
+                assert.equal(
+                    /unknown whether this batch was committed/.test(
+                        error.message
+                    ),
+                    phase === "commit"
+                );
+                return true;
+            }
+        );
+    }
+});
+
+test("a failure to build the JSON is in phase read", async () => {
+    await assert.rejects(
+        copyTable(
+            answering(Buffer.from([0xff])),
+            target().client,
+            plan,
+            2,
+            new Set()
+        ),
+        /INVALID_UTF8\) in phase read$/
+    );
+});
+
+test("prepare and sizing errors carry table, code and phase only", async () => {
+    const fail = () => {
+        throw Object.assign(new Error("SECRET"), { code: "SQLITE_ERROR" });
+    };
+    for (const phase of ["prepare", "read"]) {
+        const { db } = source(batches);
+        const prepare = db.prepare.bind(db);
+        db.prepare = ((sql: string) => {
+            if (phase === "prepare") {
+                fail();
+            }
+            const statement = prepare(sql);
+            statement.get = fail;
+            return statement;
+        }) as Database["prepare"];
+        await assert.rejects(
+            copyTable(db, target().client, plan, 2, new Set()),
+            (error: Error) => {
+                assert.equal(
+                    error.message,
+                    `copy of resources failed (code SQLITE_ERROR) in phase ${phase}`
+                );
+                assert.doesNotMatch(inspect(error), /SECRET/);
+                return true;
+            }
+        );
+    }
+});
+
+// SQLite writes a REAL with 15 significant digits, which is enough for float4
+// only. A wider target column would silently lose digits.
+test("every real column of the target is float4", () => {
+    const pg = loadDrizzleCatalog("pg");
+    const kinds = columnKinds(pg, loadDrizzleCatalog("sqlite"));
+    let seen = 0;
+    for (const table of pg.values()) {
+        for (const { name, type } of table.columns) {
+            const isFloat = /Real|Double|Numeric|Decimal/.test(type);
+            if (isFloat || kinds.get(`${table.name}.${name}`) === "real") {
+                assert.equal(type, "PgReal", `${table.name}.${name}`);
+                seen++;
+            }
+        }
+    }
+    assert.ok(seen > 0);
 });
 
 test("error description contains code, table and constraint", () => {

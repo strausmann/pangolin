@@ -8,6 +8,10 @@ export function quoteIdent(name: string): string {
     return `"${name.replaceAll('"', '""')}"`;
 }
 
+export function quoteText(value: string): string {
+    return `'${value.replaceAll("'", "''")}'`;
+}
+
 function emptyTable(name: string): TableMeta {
     return {
         name,

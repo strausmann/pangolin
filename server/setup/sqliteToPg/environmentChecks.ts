@@ -1,0 +1,138 @@
+// Checks of the source file and the target database before a row is written.
+// Messages name tables and counts, never a value from a data row.
+import { statSync } from "node:fs";
+import type { Database } from "better-sqlite3";
+import type { Client } from "pg";
+import { finding, isIgnored, JOURNAL, type Finding } from "./preflight";
+
+export function checkJournalMode(db: Database): Finding[] {
+    const [row] = db.pragma("journal_mode") as { journal_mode: string }[];
+    if (row.journal_mode.toLowerCase() !== "wal") {
+        return [];
+    }
+    return [
+        finding(
+            "SOURCE_WAL",
+            "error",
+            "",
+            "the source is in WAL mode: stop Pangolin cleanly and switch a copy to journal_mode=DELETE"
+        )
+    ];
+}
+
+function fileSize(path: string): number | undefined {
+    return statSync(path, { throwIfNoEntry: false })?.size;
+}
+
+// Run this before opening the database, which may otherwise try to recover it.
+export function checkHotJournal(
+    path: string,
+    sizeOf: (path: string) => number | undefined = fileSize
+): Finding[] {
+    return ["-journal", "-wal"]
+        .filter((suffix) => (sizeOf(path + suffix) ?? 0) > 0)
+        .map((suffix) =>
+            finding(
+                "SOURCE_HOT_JOURNAL",
+                "error",
+                "",
+                `a non-empty ${suffix} file lies next to the source: stop Pangolin cleanly and copy again`
+            )
+        );
+}
+
+export function checkIntegrity(db: Database): Finding[] {
+    let problems: number;
+    try {
+        const rows = db.pragma("integrity_check") as {
+            integrity_check: string;
+        }[];
+        problems = rows.filter((row) => row.integrity_check !== "ok").length;
+    } catch (error) {
+        const { code } = error as { code?: unknown };
+        if (!String(code).startsWith("SQLITE_CORRUPT")) {
+            throw error;
+        }
+        problems = 1;
+    }
+    if (problems === 0) {
+        return [];
+    }
+    // the report of SQLite itself may quote data, so only its size is kept
+    return [
+        finding(
+            "SOURCE_INTEGRITY",
+            "error",
+            "",
+            `PRAGMA integrity_check reports ${problems} problems`,
+            { count: problems }
+        )
+    ];
+}
+
+// The copy pages by rowid, so every copied table needs one.
+export function checkWithoutRowid(
+    db: Database,
+    tables: Iterable<string>
+): Finding[] {
+    const rows = db
+        .prepare(
+            `SELECT name FROM pragma_table_list
+             WHERE schema = 'main' AND type = 'table' AND wr = 1`
+        )
+        .all() as { name: string }[];
+    const copied = new Set(tables);
+    return rows
+        .filter(({ name }) => copied.has(name))
+        .map(({ name }) =>
+            finding(
+                "SOURCE_WITHOUT_ROWID",
+                "error",
+                name,
+                `${name} is a WITHOUT ROWID table`
+            )
+        );
+}
+
+// Pangolin's own setup writes the journal, so it proves the schema was set up.
+export async function checkTargetJournal(client: Client): Promise<Finding[]> {
+    const table = await client.query(
+        `SELECT to_regclass('public."${JOURNAL}"') IS NOT NULL AS found`
+    );
+    let found = table.rows[0].found;
+    if (found) {
+        const entries = await client.query(
+            `SELECT EXISTS (SELECT 1 FROM public."${JOURNAL}") AS found`
+        );
+        found = entries.rows[0].found;
+    }
+    if (found) {
+        return [];
+    }
+    return [
+        finding(
+            "TARGET_NO_JOURNAL",
+            "error",
+            JOURNAL,
+            "the target has no migration journal: run the migrations of the PostgreSQL image first"
+        )
+    ];
+}
+
+export function checkTargetEmpty(
+    counts: Map<string, number>,
+    truncate: boolean
+): Finding[] {
+    return [...counts]
+        .filter(([table, count]) => count > 0 && !isIgnored(table))
+        .map(([table, count]) =>
+            finding(
+                "TARGET_NOT_EMPTY",
+                truncate ? "warning" : "error",
+                table,
+                `target table ${table} holds ${count} rows` +
+                    (truncate ? ", they get truncated" : " (--truncate)"),
+                { count }
+            )
+        );
+}

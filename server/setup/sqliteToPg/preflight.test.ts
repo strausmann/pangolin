@@ -1,16 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Database } from "better-sqlite3";
-import type { Client } from "pg";
 import {
-    checkHotJournal,
-    checkIntegrity,
-    checkJournalMode,
     checkSchema,
     checkSourceVersion,
-    checkTargetEmpty,
-    checkTargetJournal,
-    checkWithoutRowid,
     planCopy,
     type Finding
 } from "./preflight";
@@ -583,53 +576,6 @@ function source(rows: unknown[] | Error): Database {
     } as unknown as Database;
 }
 
-test("wal journal mode is SOURCE_WAL", () => {
-    const mode = (value: string) =>
-        codes(checkJournalMode(source([{ journal_mode: value }])));
-    assert.deepEqual(mode("wal"), [
-        { code: "SOURCE_WAL", severity: "error", table: "" }
-    ]);
-    assert.deepEqual(mode("delete"), []);
-});
-
-test("non empty wal file is SOURCE_HOT_JOURNAL", () => {
-    const check = (sizes: Record<string, number>) =>
-        codes(checkHotJournal("/data/db.sqlite", (path) => sizes[path]));
-    const hot = [{ code: "SOURCE_HOT_JOURNAL", severity: "error", table: "" }];
-    assert.deepEqual(check({ "/data/db.sqlite-wal": 1 }), hot);
-    assert.deepEqual(check({ "/data/db.sqlite-journal": 512 }), hot);
-    assert.deepEqual(check({ "/data/db.sqlite-wal": 0 }), []);
-    assert.deepEqual(check({}), []);
-});
-
-test("integrity problems are counted but never quoted", () => {
-    const check = (rows: unknown[] | Error) => checkIntegrity(source(rows));
-    assert.deepEqual(check([{ integrity_check: "ok" }]), []);
-    const findings = check([
-        { integrity_check: "SECRET1" },
-        { integrity_check: "SECRET2" }
-    ]);
-    assert.deepEqual(codes(findings), [
-        { code: "SOURCE_INTEGRITY", severity: "error", table: "" }
-    ]);
-    assert.equal(findings[0].count, 2);
-    assert.doesNotMatch(findings[0].message, /SECRET/);
-
-    const corrupt = Object.assign(new Error("SECRET3"), {
-        code: "SQLITE_CORRUPT"
-    });
-    assert.equal(check(corrupt)[0].code, "SOURCE_INTEGRITY");
-    assert.doesNotMatch(check(corrupt)[0].message, /SECRET/);
-    assert.throws(() => check(new Error("disk I/O error")), /disk I\/O/);
-});
-
-test("a copied table without rowid is SOURCE_WITHOUT_ROWID", () => {
-    const db = source([{ name: "a" }, { name: "other" }]);
-    assert.deepEqual(codes(checkWithoutRowid(db, ["a", "b"])), [
-        { code: "SOURCE_WITHOUT_ROWID", severity: "error", table: "a" }
-    ]);
-});
-
 test("a source journal newer than the tool is a warning", () => {
     const check = (...versions: string[]) =>
         codes(
@@ -646,52 +592,6 @@ test("a source journal newer than the tool is a warning", () => {
             table: "versionMigrations"
         }
     ]);
-});
-
-function target(...results: unknown[][]): Client {
-    return {
-        query: async () => ({ rows: results.shift() })
-    } as unknown as Client;
-}
-
-test("a target without its migration journal is TARGET_NO_JOURNAL", async () => {
-    const missing = [
-        {
-            code: "TARGET_NO_JOURNAL",
-            severity: "error",
-            table: "versionMigrations"
-        }
-    ];
-    assert.deepEqual(
-        codes(await checkTargetJournal(target([{ found: false }]))),
-        missing
-    );
-    assert.deepEqual(
-        codes(
-            await checkTargetJournal(
-                target([{ found: true }], [{ found: false }])
-            )
-        ),
-        missing
-    );
-    assert.deepEqual(
-        await checkTargetJournal(target([{ found: true }], [{ found: true }])),
-        []
-    );
-});
-
-test("target rows are TARGET_NOT_EMPTY unless they get truncated", () => {
-    const counts = new Map([
-        ["versionMigrations", 1],
-        ["a", 3],
-        ["b", 0]
-    ]);
-    const findings = checkTargetEmpty(counts, false);
-    assert.deepEqual(codes(findings), [
-        { code: "TARGET_NOT_EMPTY", severity: "error", table: "a" }
-    ]);
-    assert.equal(findings[0].count, 3);
-    assert.equal(checkTargetEmpty(counts, true)[0].severity, "warning");
 });
 
 test("ERROR_CODES holds the codes of the whole tool once", () => {

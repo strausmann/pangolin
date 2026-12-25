@@ -20,6 +20,10 @@ export function resolveKind(
     return TYPE_PAIRS[`${pgType}>${sqliteType}`];
 }
 
+export function unmappedPair(pgType: string, sqliteType: string): string {
+    return `pair ${pgType} -> ${sqliteType} has no mapping`;
+}
+
 // Takes the Drizzle catalogs: live catalogs name database types instead.
 export function columnKinds(
     pg: Catalog,
@@ -32,10 +36,17 @@ export function columnKinds(
             const match = other?.columns.find(
                 ({ name }) => name === column.name
             );
-            const kind = match && resolveKind(column.type, match.type);
-            if (kind) {
-                kinds.set(`${table.name}.${column.name}`, kind);
+            if (!match) {
+                continue;
             }
+            const key = `${table.name}.${column.name}`;
+            const kind = resolveKind(column.type, match.type);
+            if (!kind) {
+                throw new Error(
+                    `${key}: ${unmappedPair(column.type, match.type)}`
+                );
+            }
+            kinds.set(key, kind);
         }
     }
     return kinds;

@@ -49,15 +49,24 @@ function catalog(table: string, columns: [string, string][]): Catalog {
     ]);
 }
 
-test("keys column kinds by table and column, shared and known columns only", () => {
+test("keys column kinds by table and column, shared columns only", () => {
     const pg = catalog("a", [
         ["flag", "PgBoolean"],
-        ["at", "PgTimestamp"],
-        ["pgOnly", "PgText"]
+        ["pgOnly", "PgTimestamp"]
     ]);
-    const sqlite = catalog("a", [
-        ["flag", "SQLiteBoolean"],
-        ["at", "SQLiteText"]
-    ]);
+    const sqlite = catalog("a", [["flag", "SQLiteBoolean"]]);
     assert.deepEqual([...columnKinds(pg, sqlite)], [["a.flag", "bool"]]);
+});
+
+test("throws for a shared column with an unregistered pair", () => {
+    assert.throws(
+        () =>
+            columnKinds(
+                catalog("a", [["at", "PgTimestamp"]]),
+                catalog("a", [["at", "SQLiteText"]])
+            ),
+        {
+            message: "a.at: pair PgTimestamp -> SQLiteText has no mapping"
+        }
+    );
 });

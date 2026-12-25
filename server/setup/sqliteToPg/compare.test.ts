@@ -141,6 +141,94 @@ test("ignores the column order of a primary key", () => {
     );
 });
 
+test("ignores the column order of a unique", () => {
+    assert.deepEqual(
+        compareCatalogs(
+            catalog(table("a", [], { uniques: [{ columns: ["x", "y"] }] })),
+            catalog(table("a", [], { uniques: [{ columns: ["y", "x"] }] }))
+        ),
+        []
+    );
+});
+
+test("reports uniques that exist on one side only", () => {
+    assert.deepEqual(
+        compareCatalogs(
+            catalog(table("a", [], { uniques: [{ columns: ["x", "y"] }] })),
+            catalog(table("a", [], { uniques: [{ columns: ["z"] }] }))
+        ),
+        [
+            { kind: "uniqueOnlyPg", table: "a", detail: "(x, y)" },
+            { kind: "uniqueOnlySqlite", table: "a", detail: "(z)" }
+        ]
+    );
+});
+
+test("tells uniques apart by their predicate", () => {
+    assert.deepEqual(
+        compareCatalogs(
+            catalog(
+                table("a", [], {
+                    uniques: [{ columns: ["x"], where: "kind = 'user'" }]
+                })
+            ),
+            catalog(table("a", [], { uniques: [{ columns: ["x"] }] }))
+        ),
+        [
+            {
+                kind: "uniqueOnlyPg",
+                table: "a",
+                detail: "(x) where kind = 'user'"
+            },
+            { kind: "uniqueOnlySqlite", table: "a", detail: "(x)" }
+        ]
+    );
+});
+
+test("leaves a unique to the primary key difference that covers it", () => {
+    assert.deepEqual(
+        compareCatalogs(
+            catalog(table("a", [], { primaryKey: ["x", "y"] })),
+            catalog(table("a", [], { uniques: [{ columns: ["y", "x"] }] }))
+        ),
+        [{ kind: "primaryKey", table: "a", detail: "pg (x, y), sqlite ()" }]
+    );
+});
+
+test("reports a partial unique although a primary key has its columns", () => {
+    assert.deepEqual(
+        compareCatalogs(
+            catalog(table("a", [], { primaryKey: ["x"] })),
+            catalog(
+                table("a", [], {
+                    uniques: [{ columns: ["x"], where: "kind = 'user'" }]
+                })
+            )
+        ),
+        [
+            { kind: "primaryKey", table: "a", detail: "pg (x), sqlite ()" },
+            {
+                kind: "uniqueOnlySqlite",
+                table: "a",
+                detail: "(x) where kind = 'user'"
+            }
+        ]
+    );
+});
+
+test("reports a unique on one side although both share that primary key", () => {
+    const shared = { primaryKey: ["x"] };
+    assert.deepEqual(
+        compareCatalogs(
+            catalog(
+                table("a", [], { ...shared, uniques: [{ columns: ["x"] }] })
+            ),
+            catalog(table("a", [], shared))
+        ),
+        [{ kind: "uniqueOnlyPg", table: "a", detail: "(x)" }]
+    );
+});
+
 test("reports an unknown pair with table and column", () => {
     assert.deepEqual(
         compareCatalogs(

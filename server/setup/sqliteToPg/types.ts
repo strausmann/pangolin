@@ -41,6 +41,8 @@ export type Difference = {
         | "columnOnlySqlite"
         | "foreignKeyOnlyPg"
         | "foreignKeyOnlySqlite"
+        | "uniqueOnlyPg"
+        | "uniqueOnlySqlite"
         | "notNull"
         | "primaryKey"
         | "autoIncrement"

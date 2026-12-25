@@ -1,15 +1,20 @@
-import { resolveKind } from "./typePairs";
+import { resolveKind, unmappedPair } from "./typePairs";
 import type {
     Catalog,
     Dialect,
     Difference,
     ForeignKeyMeta,
-    TableMeta
+    TableMeta,
+    UniqueMeta
 } from "./types";
 
 // For a boolean property that exactly one of the two sides has.
 function onlyIn(pgHasIt: boolean): string {
     return `only in ${pgHasIt ? "pg" : "sqlite"}`;
+}
+
+function sameColumns(left: string[], right: string[]): boolean {
+    return [...left].sort().join() === [...right].sort().join();
 }
 
 function compareColumns(pg: TableMeta, sqlite: TableMeta): Difference[] {
@@ -50,7 +55,7 @@ function compareColumns(pg: TableMeta, sqlite: TableMeta): Difference[] {
                 kind: "typePair",
                 table,
                 column: column.name,
-                detail: `pair ${column.type} -> ${other.type} has no mapping`
+                detail: unmappedPair(column.type, other.type)
             });
         }
     }
@@ -61,8 +66,7 @@ function compareColumns(pg: TableMeta, sqlite: TableMeta): Difference[] {
 }
 
 function comparePrimaryKeys(pg: TableMeta, sqlite: TableMeta): Difference[] {
-    const sorted = (table: TableMeta) => [...table.primaryKey].sort().join();
-    if (sorted(pg) === sorted(sqlite)) {
+    if (sameColumns(pg.primaryKey, sqlite.primaryKey)) {
         return [];
     }
     const list = (table: TableMeta) => `(${table.primaryKey.join(", ")})`;
@@ -93,6 +97,32 @@ function missingForeignKeys(
         }));
 }
 
+function missingUniques(
+    side: Dialect,
+    table: TableMeta,
+    other: TableMeta
+): Difference[] {
+    const signature = ({ columns, where }: UniqueMeta) =>
+        JSON.stringify([[...columns].sort(), where]);
+    const known = new Set(other.uniques.map(signature));
+    // The other side enforces it as its primary key, which is already reported
+    // as a difference. A partial unique is never what a primary key says.
+    const coveredByPrimaryKey = ({ columns, where }: UniqueMeta) =>
+        !where &&
+        sameColumns(columns, other.primaryKey) &&
+        !sameColumns(table.primaryKey, other.primaryKey);
+    return table.uniques
+        .filter(
+            (unique) =>
+                !known.has(signature(unique)) && !coveredByPrimaryKey(unique)
+        )
+        .map(({ columns, where }) => ({
+            kind: side === "pg" ? "uniqueOnlyPg" : "uniqueOnlySqlite",
+            table: table.name,
+            detail: `(${columns.join(", ")})${where ? ` where ${where}` : ""}`
+        }));
+}
+
 export function compareCatalogs(pg: Catalog, sqlite: Catalog): Difference[] {
     const differences: Difference[] = [];
     for (const table of pg.values()) {
@@ -105,7 +135,9 @@ export function compareCatalogs(pg: Catalog, sqlite: Catalog): Difference[] {
             ...compareColumns(table, other),
             ...comparePrimaryKeys(table, other),
             ...missingForeignKeys("pg", table, other),
-            ...missingForeignKeys("sqlite", other, table)
+            ...missingForeignKeys("sqlite", other, table),
+            ...missingUniques("pg", table, other),
+            ...missingUniques("sqlite", other, table)
         );
     }
     for (const name of sqlite.keys()) {

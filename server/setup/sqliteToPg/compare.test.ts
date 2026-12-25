@@ -94,6 +94,40 @@ test("reports columns and foreign keys that exist on one side only", () => {
     ]);
 });
 
+function compareForeignKeys(sqliteKey: typeof parent) {
+    const build = (dialect: Dialect, key: typeof parent) =>
+        catalog(
+            table("a", [column(dialect, "parentId")], { foreignKeys: [key] })
+        );
+    return compareCatalogs(build("pg", parent), build("sqlite", sqliteKey));
+}
+
+function foreignKeyDifferences(sqliteDetail: string) {
+    const shared = { table: "a", column: "parentId" };
+    return [
+        {
+            kind: "foreignKeyOnlyPg",
+            ...shared,
+            detail: "references parents (id)"
+        },
+        { kind: "foreignKeyOnlySqlite", ...shared, detail: sqliteDetail }
+    ];
+}
+
+test("tells foreign keys apart by the referenced table", () => {
+    assert.deepEqual(
+        compareForeignKeys({ ...parent, refTable: "others" }),
+        foreignKeyDifferences("references others (id)")
+    );
+});
+
+test("tells foreign keys apart by the referenced columns", () => {
+    assert.deepEqual(
+        compareForeignKeys({ ...parent, refColumns: ["key"] }),
+        foreignKeyDifferences("references parents (key)")
+    );
+});
+
 test("reports which side declares NOT NULL and autoincrement", () => {
     const pg = catalog(
         table("a", [

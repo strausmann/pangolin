@@ -1,6 +1,6 @@
 // Reads table metadata from the Drizzle schema objects. The schema modules are
 // imported directly: @server/db would pick one dialect and open a database.
-import { getTableName, is, SQL } from "drizzle-orm";
+import { getTableName, is, SQL, Table } from "drizzle-orm";
 import * as pgCore from "drizzle-orm/pg-core";
 import * as sqliteCore from "drizzle-orm/sqlite-core";
 import * as pgSchema from "../../db/pg/schema/schema";
@@ -15,17 +15,41 @@ type TableConfig =
 
 const predicateDialect = new sqliteCore.SQLiteSyncDialect();
 
+// The catalog is keyed by database name, so a second table of the same name
+// would silently replace the first. A re-export of the same table is fine.
+export function distinctTables<T extends Table>(tables: T[]): T[] {
+    const byName = new Map<string, T>();
+    for (const table of tables) {
+        const name = getTableName(table);
+        if ((byName.get(name) ?? table) !== table) {
+            throw new Error(`two different tables are named ${name}`);
+        }
+        byName.set(name, table);
+    }
+    return [...byName.values()];
+}
+
+// Concatenates the exports: merging the modules into one object would let an
+// export of one replace a namesake of the other.
 function tableConfigs(dialect: Dialect): TableConfig[] {
     if (dialect === "pg") {
-        return Object.values({ ...pgSchema, ...pgPrivateSchema })
-            .filter((value) => is(value, pgCore.PgTable))
-            .map((table) => pgCore.getTableConfig(table as pgCore.PgTable));
-    }
-    return Object.values({ ...sqliteSchema, ...sqlitePrivateSchema })
-        .filter((value) => is(value, sqliteCore.SQLiteTable))
-        .map((table) =>
-            sqliteCore.getTableConfig(table as sqliteCore.SQLiteTable)
+        const tables = [
+            ...Object.values(pgSchema),
+            ...Object.values(pgPrivateSchema)
+        ].filter((value) => is(value, pgCore.PgTable)) as pgCore.PgTable[];
+        return distinctTables(tables).map((table) =>
+            pgCore.getTableConfig(table)
         );
+    }
+    const tables = [
+        ...Object.values(sqliteSchema),
+        ...Object.values(sqlitePrivateSchema)
+    ].filter((value) =>
+        is(value, sqliteCore.SQLiteTable)
+    ) as sqliteCore.SQLiteTable[];
+    return distinctTables(tables).map((table) =>
+        sqliteCore.getTableConfig(table)
+    );
 }
 
 function columnName(table: string, column: unknown): string {
@@ -66,7 +90,7 @@ function primaryKey(config: TableConfig): string[] {
     return columns.map((column) => column.name);
 }
 
-function tableMeta(config: TableConfig): TableMeta {
+export function tableMeta(config: TableConfig): TableMeta {
     return {
         name: config.name,
         columns: config.columns.map((column) => {

@@ -51,6 +51,20 @@ test("every documented exception carries a reason", () => {
     }
 });
 
+test("columns that only PostgreSQL has may stay empty", () => {
+    const pgOnly = PARITY_EXCEPTIONS.filter(
+        ({ kind }) => kind === "columnOnlyPg"
+    );
+    assert.ok(pgOnly.length > 0);
+    for (const { table, column: name } of pgOnly) {
+        const { notNull, hasDefault } = column(pg, table, name!)!;
+        assert.deepEqual(
+            { table, name, notNull, hasDefault },
+            { table, name, notNull: false, hasDefault: false }
+        );
+    }
+});
+
 test("both catalogs are non-empty and share every table that is not an exception", () => {
     const oneSided = new Set(
         PARITY_EXCEPTIONS.filter(

@@ -461,6 +461,55 @@ test("accept-loss by table.column downgrades DATA_LOSS to a warning", () => {
     assert.equal(extraColumn(3, ["a.other"])[0].severity, "error");
 });
 
+test("accept-loss by table does not accept the columns of a table", () => {
+    assert.deepEqual(codes(extraColumn(3, ["a"])), [
+        { code: "DATA_LOSS", severity: "error", table: "a", column: "old" },
+        { code: "UNKNOWN_OPTION_NAME", severity: "error", table: "a" }
+    ]);
+});
+
+test("an accept-loss name that matches nothing is an error", () => {
+    const unknown = extraColumn(0, ["a.id", "nothing", "a.old"]);
+    assert.deepEqual(codes(unknown), [
+        {
+            code: "SOURCE_ONLY_COLUMN",
+            severity: "warning",
+            table: "a",
+            column: "old"
+        },
+        {
+            code: "UNKNOWN_OPTION_NAME",
+            severity: "error",
+            table: "a",
+            column: "id"
+        },
+        { code: "UNKNOWN_OPTION_NAME", severity: "error", table: "nothing" }
+    ]);
+    assert.match(unknown[1].message, /--accept-loss a\.id/);
+});
+
+test("a skip-table name that matches no source table is an error", () => {
+    const { findings } = planCopy(
+        input({
+            pgLive: catalog(live("a", "id"), live("pgOnly", "id")),
+            sqliteLive: catalog(
+                live("a", "id"),
+                live("versionMigrations", "version")
+            ),
+            skipTables: ["A", "pgOnly", "versionMigrations"]
+        })
+    );
+    assert.deepEqual(
+        codes(findings),
+        ["A", "pgOnly", "versionMigrations"].map((table) => ({
+            code: "UNKNOWN_OPTION_NAME",
+            severity: "error",
+            table
+        }))
+    );
+    assert.match(findings[0].message, /--skip-table A/);
+});
+
 test("accept-loss by table covers a source-only table", () => {
     const run = (rows: number, acceptLoss: string[]) =>
         codes(
@@ -536,6 +585,33 @@ test("skipping a parent without references or with its child is fine", () => {
     );
 });
 
+test("a skipped composite parent is counted as an upper bound", () => {
+    const child = {
+        ...live("child", "a", "b"),
+        foreignKeys: [
+            { columns: ["a", "b"], refTable: "parent", refColumns: ["a", "b"] }
+        ]
+    };
+    const { findings } = planCopy(
+        input({
+            pgLive: catalog(child, live("parent", "a", "b")),
+            sqliteLive: catalog(
+                live("child", "a", "b"),
+                live("parent", "a", "b")
+            ),
+            nonNullCounts: new Map([
+                ["child.a", 5],
+                ["child.b", 3]
+            ]),
+            skipTables: ["parent"]
+        })
+    );
+    assert.equal(findings[1].code, "SKIPPED_PARENT");
+    assert.equal(findings[1].count, 3);
+    assert.match(findings[1].message, /in up to 3 rows/);
+    assert.doesNotMatch(skipParent(2, ["parent"]).findings[1].message, /up to/);
+});
+
 test("a missing count or column kind stops the plan", () => {
     const tables = {
         pgLive: catalog(live("a", "id")),
@@ -595,21 +671,35 @@ test("a source journal newer than the tool is a warning", () => {
 });
 
 test("ERROR_CODES holds the codes of the whole tool once", () => {
-    assert.equal(new Set(ERROR_CODES).size, ERROR_CODES.length);
-    for (const code of [
-        "BAD_BOOLEAN",
-        "BAD_INT4",
-        "BAD_INT8",
-        "BAD_REAL",
-        "BAD_TEXT",
-        "NUL_CHARACTER",
-        "TOO_LONG",
-        "NULL_IN_NOT_NULL",
-        "DUPLICATE_KEY",
-        "ORPHAN",
-        "SOURCE_FOREIGN_KEY",
-        "UNEXPECTED_UNIQUE"
-    ]) {
-        assert.ok((ERROR_CODES as readonly string[]).includes(code), code);
-    }
+    assert.deepEqual(
+        [...ERROR_CODES].sort(),
+        [
+            "BAD_BOOLEAN",
+            "BAD_INT4",
+            "BAD_INT8",
+            "BAD_REAL",
+            "BAD_TEXT",
+            "DATA_LOSS",
+            "DUPLICATE_KEY",
+            "MISSING_COLUMN",
+            "MISSING_TABLE",
+            "NOT_NULL_MISMATCH",
+            "NULL_IN_NOT_NULL",
+            "NUL_CHARACTER",
+            "ORPHAN",
+            "PRIMARY_KEY_MISMATCH",
+            "SKIPPED_PARENT",
+            "SOURCE_FOREIGN_KEY",
+            "SOURCE_HOT_JOURNAL",
+            "SOURCE_INTEGRITY",
+            "SOURCE_WAL",
+            "SOURCE_WITHOUT_ROWID",
+            "TARGET_NOT_EMPTY",
+            "TARGET_NO_JOURNAL",
+            "TOO_LONG",
+            "TYPE_MISMATCH",
+            "UNEXPECTED_UNIQUE",
+            "UNKNOWN_OPTION_NAME"
+        ].sort()
+    );
 });

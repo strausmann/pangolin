@@ -46,12 +46,38 @@ test("wal journal mode is SOURCE_WAL", () => {
 
 test("non empty wal file is SOURCE_HOT_JOURNAL", () => {
     const check = (sizes: Record<string, number>) =>
-        codes(checkHotJournal("/data/db.sqlite", (path) => sizes[path]));
+        codes(
+            checkHotJournal(
+                "/data/db.sqlite",
+                (path) => sizes[path],
+                (path) => path
+            )
+        );
     const hot = [{ code: "SOURCE_HOT_JOURNAL", severity: "error", table: "" }];
     assert.deepEqual(check({ "/data/db.sqlite-wal": 1 }), hot);
     assert.deepEqual(check({ "/data/db.sqlite-journal": 512 }), hot);
     assert.deepEqual(check({ "/data/db.sqlite-wal": 0 }), []);
     assert.deepEqual(check({}), []);
+});
+
+test("journal files are looked for next to the file behind a symlink", () => {
+    const findings = checkHotJournal(
+        "/link/db.sqlite",
+        (path) => (path === "/data/real.sqlite-wal" ? 1 : undefined),
+        (path) => (path === "/link/db.sqlite" ? "/data/real.sqlite" : path)
+    );
+    assert.deepEqual(codes(findings), [
+        { code: "SOURCE_HOT_JOURNAL", severity: "error", table: "" }
+    ]);
+});
+
+test("a capped integrity report says at least", () => {
+    const message = (problems: number) =>
+        checkIntegrity(
+            source(Array(problems).fill({ integrity_check: "broken" }))
+        )[0].message;
+    assert.match(message(99), /reports 99 problems/);
+    assert.match(message(100), /reports at least 100 problems/);
 });
 
 test("integrity problems are counted but never quoted", () => {

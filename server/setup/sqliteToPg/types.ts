@@ -52,6 +52,7 @@ export const ERROR_CODES = [
     // loss rule
     "DATA_LOSS",
     "SKIPPED_PARENT",
+    "UNKNOWN_OPTION_NAME",
     // data
     "BAD_BOOLEAN",
     "BAD_INT4",

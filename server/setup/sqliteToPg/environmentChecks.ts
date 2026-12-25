@@ -1,6 +1,6 @@
 // Checks of the source file and the target database before a row is written.
 // Messages name tables and counts, never a value from a data row.
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import type { Database } from "better-sqlite3";
 import type { Client } from "pg";
 import { finding, isIgnored, JOURNAL, type Finding } from "./preflight";
@@ -25,12 +25,15 @@ function fileSize(path: string): number | undefined {
 }
 
 // Run this before opening the database, which may otherwise try to recover it.
+// SQLite keeps these files next to the file a symlink points to.
 export function checkHotJournal(
     path: string,
-    sizeOf: (path: string) => number | undefined = fileSize
+    sizeOf: (path: string) => number | undefined = fileSize,
+    resolvePath: (path: string) => string = realpathSync
 ): Finding[] {
+    const file = resolvePath(path);
     return ["-journal", "-wal"]
-        .filter((suffix) => (sizeOf(path + suffix) ?? 0) > 0)
+        .filter((suffix) => (sizeOf(file + suffix) ?? 0) > 0)
         .map((suffix) =>
             finding(
                 "SOURCE_HOT_JOURNAL",
@@ -40,6 +43,9 @@ export function checkHotJournal(
             )
         );
 }
+
+// integrity_check stops reporting after this many problems
+const INTEGRITY_LIMIT = 100;
 
 export function checkIntegrity(db: Database): Finding[] {
     let problems: number;
@@ -64,7 +70,7 @@ export function checkIntegrity(db: Database): Finding[] {
             "SOURCE_INTEGRITY",
             "error",
             "",
-            `PRAGMA integrity_check reports ${problems} problems`,
+            `PRAGMA integrity_check reports ${problems >= INTEGRITY_LIMIT ? "at least " : ""}${problems} problems`,
             { count: problems }
         )
     ];

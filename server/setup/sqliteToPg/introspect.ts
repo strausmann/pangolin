@@ -24,6 +24,8 @@ type SqliteColumn = {
     notnull: number;
     dflt_value: unknown;
     pk: number;
+    // 1 hidden column of a virtual table, 2 and 3 generated columns
+    hidden: number;
 };
 
 type SqliteForeignKey = {
@@ -42,7 +44,8 @@ export function introspectSqlite(db: Database): Catalog {
         )
         .all() as { name: string; sql: string }[];
     const columnsOf = db.prepare(
-        `SELECT name, type, "notnull", dflt_value, pk FROM pragma_table_info(?)`
+        `SELECT name, type, "notnull", dflt_value, pk, hidden
+         FROM pragma_table_xinfo(?)`
     );
     const foreignKeysOf = db.prepare(
         `SELECT id, "table" AS refTable, "from" AS "column", "to" AS refColumn
@@ -53,7 +56,10 @@ export function introspectSqlite(db: Database): Catalog {
     const implicit: { refColumns: string[]; parent: string }[] = [];
     for (const { name, sql } of tables) {
         const table = emptyTable(name);
-        const columns = columnsOf.all(name) as SqliteColumn[];
+        // table_info would leave out generated columns, and their data with them
+        const columns = (columnsOf.all(name) as SqliteColumn[]).filter(
+            (column) => column.hidden !== 1
+        );
         table.primaryKey = columns
             .filter((column) => column.pk > 0)
             .sort((left, right) => left.pk - right.pk)

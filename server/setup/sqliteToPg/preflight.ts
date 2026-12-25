@@ -3,6 +3,7 @@
 // a value from a data row.
 import type { Database } from "better-sqlite3";
 import semver from "semver";
+import { checkOptionNames } from "./optionNames";
 import { topologicalOrder } from "./order";
 import type {
     Catalog,
@@ -310,7 +311,8 @@ export function planCopy(input: {
             );
             return;
         }
-        const isAccepted = accepted.has(name) || accepted.has(table);
+        // strict: a table name does not accept the columns of that table
+        const isAccepted = accepted.has(name);
         findings.push(
             finding(
                 "DATA_LOSS",
@@ -355,6 +357,15 @@ export function planCopy(input: {
         }
     }
 
+    findings.push(
+        ...checkOptionNames(
+            [...sqliteLive.values()].filter((table) => !isIgnored(table.name)),
+            pgLive,
+            input.skipTables,
+            input.acceptLoss
+        )
+    );
+
     const plans: TableCopyPlan[] = [];
     for (const table of topologicalOrder(pgLive)) {
         const source = sqliteLive.get(table);
@@ -389,6 +400,7 @@ export function planCopy(input: {
                 continue;
             }
             // at most this many rows have the whole key set
+            const bound = key.columns.length > 1 ? "up to " : "";
             const count = Math.min(
                 ...key.columns.map((name) =>
                     countOf(nonNullCounts, `${table}.${name}`)
@@ -401,7 +413,7 @@ export function planCopy(input: {
                         "SKIPPED_PARENT",
                         "error",
                         table,
-                        `${table}.${column} references the skipped table ${key.refTable} in ${count} rows`,
+                        `${table}.${column} references the skipped table ${key.refTable} in ${bound}${count} rows`,
                         { column, count }
                     )
                 );

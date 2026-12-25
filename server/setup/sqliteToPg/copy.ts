@@ -155,7 +155,8 @@ function prepare(db: Database, { first, next }: Pages) {
 
 // Returns the number of rows inserted. A failed batch is rolled back, the
 // batches before it stay. The table is read in one transaction of the source,
-// or in that of the caller.
+// or in that of the caller. An aborted signal stops it with an error before the
+// next batch.
 //
 // Relies on the preflight: for example, json_object would turn a blob that
 // holds valid JSONB into JSON instead of failing.
@@ -164,7 +165,8 @@ export async function copyTable(
     client: Client,
     plan: TableCopyPlan,
     batchSize: number,
-    excluded: Set<bigint>
+    excluded: Set<bigint>,
+    signal?: AbortSignal
 ): Promise<number> {
     // LIMIT 0 would copy nothing and report success, a negative one has no limit
     if (!Number.isSafeInteger(batchSize) || batchSize < 1) {
@@ -191,6 +193,10 @@ export async function copyTable(
         let copied = 0;
         let last: bigint | undefined;
         for (;;) {
+            // between batches only: a batch is committed or rolled back whole
+            if (signal?.aborted) {
+                throw new Error(`copy of ${plan.table} was interrupted`);
+            }
             const page = last === undefined ? "first" : "next";
             const after = last === undefined ? [] : [last];
             let batch: { rows: bigint; first: bigint; last: bigint };

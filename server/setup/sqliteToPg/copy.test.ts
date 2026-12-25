@@ -340,6 +340,23 @@ test("a transaction of the caller is left open", async () => {
     assert.ok(!log.some((entry) => entry.startsWith("sqlite")));
 });
 
+test("an aborted copy commits the current batch and reads no further", async () => {
+    const log: string[] = [];
+    const { db } = source(batches, log);
+    const controller = new AbortController();
+    const { client, statements } = target((sql) => {
+        if (sql.startsWith("INSERT")) {
+            controller.abort();
+        }
+    });
+    await assert.rejects(
+        copyTable(db, client, plan, 2, new Set(), controller.signal),
+        /copy of resources was interrupted/
+    );
+    assert.deepEqual(statements.slice(1), ["BEGIN", "[1]", "COMMIT"]);
+    assert.equal(log.at(-1), "sqlite ROLLBACK");
+});
+
 test("copyTable fails a batch that inserts fewer rows than it read", async () => {
     const { db } = source(batches);
     const { client, statements } = target(undefined, [1]);

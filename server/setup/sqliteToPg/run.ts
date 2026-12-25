@@ -1,5 +1,4 @@
-// The command line and the order of a run: check everything, then copy, then
-// count again.
+// The order of a run: check everything, then copy, then count again.
 //
 // No output of this file holds the connection string or a value of a row. An
 // error that carries a code is reduced to that code, because its message may
@@ -7,6 +6,7 @@
 import SQLite, { type Database } from "better-sqlite3";
 import { Client } from "pg";
 import { APP_VERSION } from "../../lib/consts";
+import type { Options } from "./args";
 import { loadDrizzleCatalog } from "./catalog";
 import { copyTable } from "./copy";
 import {
@@ -18,7 +18,7 @@ import {
     checkTargetJournal,
     checkWithoutRowid
 } from "./environmentChecks";
-import { parseDropRule, resolveExclusions, type DropRule } from "./exclusions";
+import { resolveExclusions } from "./exclusions";
 import {
     analyzeTarget,
     checkHighWaterMarks,
@@ -45,128 +45,10 @@ import { buildReport, formatFindings, formatTable } from "./report";
 import { columnKinds } from "./typePairs";
 import type { Catalog } from "./types";
 
-export type Options = {
-    sqlitePath: string;
-    pgUrl: string;
-    batchSize: number;
-    skipTables: string[];
-    acceptLoss: string[];
-    dropRows: DropRule[];
-    truncate: boolean;
-    dryRun: boolean;
-};
-
 export type MigrationDeps = {
     openSource(path: string): Database;
     connectTarget(url: string): Promise<Client>;
 };
-
-export const HELP = `Copies the data of a Pangolin SQLite database into PostgreSQL.
-
-Usage: node dist/migrate-sqlite-to-pg.mjs --sqlite <file> [options]
-
-The target has to carry the schema of the same Pangolin version already (run
-dist/migrations.mjs against it first). Stop Pangolin before you start.
-
-  --sqlite <file>         SQLite database, opened read only (required)
-  --pg <url>              PostgreSQL connection string. It shows up in the
-                          process list: prefer the environment variable
-                          POSTGRES_CONNECTION_STRING
-  --batch-size <rows>     rows per transaction (default 5000)
-  --skip-table <table>    do not copy this table (repeatable)
-  --accept-loss <name>    leave out data of a table or table.column that only
-                          the source has (repeatable)
-  --drop-rows <table>:<CODE>
-                          leave out the rows of a table that a data check
-                          reports under CODE (repeatable)
-  --truncate              empty the target tables before the copy
-  --dry-run               check and count only, write nothing
-  --help                  show this text
-
-Exit codes: 0 done, 1 row counts differ after the copy, 2 a check failed and
-nothing was written, 3 runtime error or interrupted, 64 wrong usage.
-`;
-
-export class UsageError extends Error {
-    name = "UsageError";
-}
-
-const SINGLE = ["--sqlite", "--pg", "--batch-size"];
-const REPEATABLE = ["--skip-table", "--accept-loss", "--drop-rows"];
-const FLAGS = ["--truncate", "--dry-run"];
-
-// A message never quotes an argument that is not a plain option name: any
-// other one may be a misplaced connection string.
-function readArgs(argv: string[]): Map<string, string[]> {
-    const given = new Map<string, string[]>();
-    for (let index = 0; index < argv.length; index++) {
-        const argument = argv[index];
-        const equals = argument.indexOf("=");
-        const name = equals < 0 ? argument : argument.slice(0, equals);
-        let value = equals < 0 ? undefined : argument.slice(equals + 1);
-        const flag = FLAGS.includes(name);
-        if (!flag && !SINGLE.includes(name) && !REPEATABLE.includes(name)) {
-            throw new UsageError(
-                /^--[a-z-]+$/.test(name)
-                    ? `unknown option ${name}`
-                    : `unexpected argument number ${index + 1}`
-            );
-        }
-        if (given.has(name) && !REPEATABLE.includes(name)) {
-            throw new UsageError(`${name} is given more than once`);
-        }
-        if (flag) {
-            if (value !== undefined) {
-                throw new UsageError(`${name} takes no value`);
-            }
-            value = "";
-        } else {
-            value ??= argv[++index];
-            if (!value || value.startsWith("--")) {
-                throw new UsageError(`${name} needs a value`);
-            }
-        }
-        given.set(name, [...(given.get(name) ?? []), value]);
-    }
-    return given;
-}
-
-function dropRule(value: string): DropRule {
-    try {
-        return parseDropRule(value);
-    } catch (error) {
-        const { message } = error as Error;
-        throw new UsageError(message.replace(value, "<value>"));
-    }
-}
-
-export function parseArgs(argv: string[], env: NodeJS.ProcessEnv): Options {
-    const given = readArgs(argv);
-    const sqlitePath = given.get("--sqlite")?.[0];
-    if (!sqlitePath) {
-        throw new UsageError("--sqlite <file> is required");
-    }
-    const pgUrl = given.get("--pg")?.[0] ?? env.POSTGRES_CONNECTION_STRING;
-    if (!pgUrl) {
-        throw new UsageError(
-            "a connection string is required: set POSTGRES_CONNECTION_STRING or use --pg"
-        );
-    }
-    const size = given.get("--batch-size")?.[0] ?? "5000";
-    if (!/^[1-9]\d*$/.test(size) || !Number.isSafeInteger(Number(size))) {
-        throw new UsageError("--batch-size needs a positive integer");
-    }
-    return {
-        sqlitePath,
-        pgUrl,
-        batchSize: Number(size),
-        skipTables: given.get("--skip-table") ?? [],
-        acceptLoss: given.get("--accept-loss") ?? [],
-        dropRows: (given.get("--drop-rows") ?? []).map(dropRule),
-        truncate: given.has("--truncate"),
-        dryRun: given.has("--dry-run")
-    };
-}
 
 const defaultDeps: MigrationDeps = {
     openSource: (path) =>

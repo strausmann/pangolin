@@ -10,14 +10,8 @@ import { inspect } from "node:util";
 import type { Database } from "better-sqlite3";
 import type { Client } from "pg";
 import { loadDrizzleCatalog } from "./catalog";
-import {
-    HELP,
-    parseArgs,
-    runMigration,
-    UsageError,
-    type MigrationDeps,
-    type Options
-} from "./run";
+import { HELP, parseArgs, UsageError, type Options } from "./args";
+import { runMigration, type MigrationDeps } from "./run";
 
 const directory = mkdtempSync(join(tmpdir(), "sqlite-to-pg-"));
 const sqlitePath = join(directory, "db.sqlite");

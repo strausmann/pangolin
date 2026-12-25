@@ -1,5 +1,6 @@
 // Entry point of dist/migrate-sqlite-to-pg.mjs.
-import { HELP, parseArgs, runMigration, UsageError, type Options } from "./run";
+import { HELP, parseArgs, UsageError, type Options } from "./args";
+import { runMigration } from "./run";
 
 async function main(argv: string[]): Promise<number> {
     if (argv.includes("--help")) {

@@ -95,6 +95,7 @@ function fakes(world: World) {
                 throw new Error("close failed");
             }
         },
+        function() {},
         pragma(name: string) {
             const answers: Record<string, unknown[]> = {
                 encoding: [{ encoding: "UTF-8" }],

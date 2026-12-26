@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type { Database } from "better-sqlite3";
 import {
     buildDataChecks,
+    defineFunctions,
     rowidLists,
     runDataChecks,
     tableChecks,
@@ -141,8 +142,89 @@ test("no boolean check for text columns", () => {
     assert.deepEqual(codes, [
         "BAD_TEXT",
         "NUL_CHARACTER",
+        "INVALID_UTF8",
         "SOURCE_FOREIGN_KEY"
     ]);
+});
+
+const mixed = plan("t", [
+    column("a", "text"),
+    column("n", "int4"),
+    column("b", "text")
+]);
+
+// one call per row: the separator is ASCII, so no two values can complete each
+// other's bytes
+test("INVALID_UTF8 hands the text values of a row to one call", () => {
+    const checks = buildDataChecks([mixed]).filter(
+        ({ code }) => code === "INVALID_UTF8"
+    );
+    assert.equal(checks.length, 1);
+    assert.equal(
+        checks[0].scan!.condition,
+        `NOT copy_is_utf8(CAST(concat_ws(' ', ` +
+            `CASE WHEN typeof("t"."a") = 'text' THEN "t"."a" END, ` +
+            `CASE WHEN typeof("t"."b") = 'text' THEN "t"."b" END) AS BLOB))`
+    );
+});
+
+test("the UTF-8 function judges the bytes", () => {
+    const defined: Record<string, (bytes: Buffer) => number> = {};
+    defineFunctions({
+        function: (
+            name: string,
+            _options: unknown,
+            body: (bytes: Buffer) => number
+        ) => {
+            defined[name] = body;
+        }
+    } as unknown as Database);
+    const judge = defined.copy_is_utf8;
+    assert.equal(judge(Buffer.from("plain Ünïcode \u{1F600} \uFFFD")), 1);
+    assert.equal(judge(Buffer.alloc(0)), 1);
+    // a lone continuation byte, a cut sequence, an overlong form, a surrogate
+    for (const bytes of [
+        [0x61, 0x80],
+        [0xc3],
+        [0xc0, 0xaf],
+        [0xed, 0xa0, 0x80]
+    ]) {
+        assert.equal(judge(Buffer.from(bytes)), 0);
+    }
+});
+
+test("rows that are not UTF-8 are counted per column, without a value", () => {
+    const statements: string[] = [];
+    const findings = runDataChecks(
+        database((sql) => {
+            statements.push(sql);
+            if (sql.includes("pragma_foreign_key_check")) {
+                return { n: 0, other: 0 };
+            }
+            // the shared scan finds two rows, the second statement says where
+            return sql.includes(`"t"."n"`)
+                ? { n0: 0, n1: 0, n2: 0, n3: 0, n4: 0, n5: 2 }
+                : { n0: 0, n1: 2 };
+        }),
+        buildDataChecks([mixed])
+    );
+    assert.equal(statements.length, 3);
+    assert.deepEqual(
+        findings.map(({ message }) => message),
+        ["t.b: text that is not UTF-8 in 2 rows (--drop-rows t:INVALID_UTF8)"]
+    );
+});
+
+test("a clean table takes no second look for UTF-8", () => {
+    const statements: string[] = [];
+    runDataChecks(
+        database((sql) => {
+            statements.push(sql);
+            return { n: 0, other: 0 };
+        }),
+        buildDataChecks([mixed])
+    );
+    assert.equal(statements.length, 2);
 });
 
 test("DUPLICATE_KEY groups the primary key and every unique", () => {

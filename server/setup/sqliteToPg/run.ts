@@ -9,6 +9,7 @@ import { APP_VERSION } from "../../lib/consts";
 import type { Options } from "./args";
 import { loadDrizzleCatalog } from "./catalog";
 import { copyTable } from "./copy";
+import { defineFunctions } from "./dataChecks";
 import {
     checkEncoding,
     checkHotJournal,
@@ -414,6 +415,7 @@ export async function runMigration(
         }
         run.step = "opening the source";
         db = deps.openSource(options.sqlitePath);
+        defineFunctions(db);
         // one snapshot for the checks, the copy and the counts
         db.exec("BEGIN");
         run.step = CONNECTING;

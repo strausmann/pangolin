@@ -29,6 +29,7 @@ const DROP_CODES = [
     "BAD_REAL",
     "BAD_TEXT",
     "NUL_CHARACTER",
+    "INVALID_UTF8",
     "TOO_LONG",
     "NULL_IN_NOT_NULL",
     "ORPHAN",

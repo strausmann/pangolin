@@ -2,6 +2,7 @@
 // only. Nothing but counts and row ids leaves the database: no finding carries
 // a value from a row.
 import type { Database } from "better-sqlite3";
+import { isUtf8 } from "node:buffer";
 import { quoteIdent, quoteText } from "./introspect";
 import { finding, type Finding, type TableCopyPlan } from "./preflight";
 
@@ -13,6 +14,9 @@ export type DataCheck = {
     // set for a check that looks at one row at a time, so that all of them
     // can share one scan per table
     scan?: { condition: string; kept?: string };
+    // for a check over whole rows: the checks per column that name the columns,
+    // run only if it finds a row
+    perColumn?: DataCheck[];
     // named parameters of sql, condition and kept
     params?: Params;
 };
@@ -35,6 +39,7 @@ const PROBLEMS: Record<string, string> = {
     BAD_REAL: "a value that is not a number a real column can hold",
     BAD_TEXT: "a blob",
     NUL_CHARACTER: "a zero character",
+    INVALID_UTF8: "text that is not UTF-8",
     TOO_LONG: "a text that is too long",
     NULL_IN_NOT_NULL: "NULL in a NOT NULL column",
     DUPLICATE_KEY: "rows repeat a key",
@@ -48,6 +53,25 @@ const PROBLEMS: Record<string, string> = {
 // below REAL_UNDERFLOW (but not zero) to zero, and both are errors.
 const REAL_OVERFLOW = 3.402823567797335e38;
 const REAL_UNDERFLOW = 7.006492321624085e-46;
+
+// SQLite stores whatever bytes it was given as text, and has no function that
+// tells whether they are UTF-8.
+export function defineFunctions(db: Database): void {
+    db.function("copy_is_utf8", { deterministic: true }, (bytes) =>
+        isUtf8(bytes as Buffer) ? 1 : 0
+    );
+}
+
+// One call into JavaScript per row, not per value: on 1.5 million log rows this
+// adds about 10 s to the scan of a table, a call for every value adds 45 s. The
+// separator is ASCII, so the bytes of one value cannot complete those of the
+// next one.
+function utf8Condition(refs: string[]): string {
+    const texts = refs.map(
+        (ref) => `CASE WHEN typeof(${ref}) = 'text' THEN ${ref} END`
+    );
+    return `NOT copy_is_utf8(CAST(concat_ws(' ', ${texts.join(", ")}) AS BLOB))`;
+}
 
 // A list is large, so it is written once and every statement binds that string.
 export function rowidLists(excluded: Excluded): RowidLists {
@@ -232,7 +256,7 @@ export function rowChecks(
     const kept = keptRows(`${from}._rowid_`, "own", lists(table));
     const rowCheck = (
         code: string,
-        column: string,
+        column: string | undefined,
         condition: string,
         parent?: Filter
     ): DataCheck => {
@@ -240,7 +264,7 @@ export function rowChecks(
         return {
             code,
             table,
-            column,
+            ...(column !== undefined && { column }),
             sql: `SELECT count(*) AS n FROM ${from}${whereClause(kept?.sql, `(${condition})`)}`,
             scan: { condition, ...(kept && { kept: kept.sql }) },
             ...(params && { params })
@@ -253,6 +277,25 @@ export function rowChecks(
             .filter(([code]) => wanted(code))
             .map(([code, condition]) => rowCheck(code, column.name, condition))
     );
+    const texts = plan.columns
+        .filter(({ kind }) => kind === "text")
+        .map(({ name }) => ({
+            name,
+            ref: `${from}.${quoteIdent(name)}`
+        }));
+    const encoding: DataCheck[] = [];
+    if (wanted("INVALID_UTF8") && texts.length > 0) {
+        encoding.push({
+            ...rowCheck(
+                "INVALID_UTF8",
+                undefined,
+                utf8Condition(texts.map(({ ref }) => ref))
+            ),
+            perColumn: texts.map(({ name, ref }) =>
+                rowCheck("INVALID_UTF8", name, utf8Condition([ref]))
+            )
+        });
+    }
     const orphans = (wanted("ORPHAN") ? plan.foreignKeys : []).flatMap(
         (key) => {
             // the position of the parent names its parameter
@@ -273,7 +316,7 @@ export function rowChecks(
             );
         }
     );
-    return [...values, ...orphans];
+    return [...values, ...encoding, ...orphans];
 }
 
 export function tableChecks(
@@ -344,8 +387,21 @@ function scanCounts(db: Database, checks: DataCheck[]): Map<DataCheck, number> {
 
 export function runDataChecks(db: Database, checks: DataCheck[]): Finding[] {
     const counts = scanCounts(db, checks);
+    // a check over whole rows that found some is replaced by its columns
+    const found = checks.filter(
+        (check) => check.perColumn && counts.get(check)! > 0
+    );
+    for (const [check, count] of scanCounts(
+        db,
+        found.flatMap((check) => check.perColumn!)
+    )) {
+        counts.set(check, count);
+    }
+    const reported = checks.flatMap((check) =>
+        found.includes(check) ? check.perColumn! : [check]
+    );
     const findings: Finding[] = [];
-    for (const check of checks) {
+    for (const check of reported) {
         const { code, table, column } = check;
         const row = check.scan
             ? { n: counts.get(check)!, other: 0 }

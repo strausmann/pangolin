@@ -838,6 +838,7 @@ test("ERROR_CODES holds the codes of the whole tool once", () => {
             "DATA_LOSS",
             "DOTTED_NAME",
             "DUPLICATE_KEY",
+            "INVALID_UTF8",
             "EXTRA_COLUMN",
             "EXTRA_TABLE",
             "MISSING_COLUMN",

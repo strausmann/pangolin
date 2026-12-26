@@ -301,7 +301,10 @@ export async function resetSequences(
     return count;
 }
 
-// The current database only. No VACUUM: freshly copied tables hold no dead rows.
+// The current database only. Freshly copied tables hold no dead rows, but their
+// visibility map stays empty until autovacuum has run, so index-only scans still
+// read the table until then. VACUUM here is not worth it: on 1.5 million log
+// rows VACUUM (ANALYZE) took 50 s against 9 s for ANALYZE and 173 s of copying.
 export async function analyzeTarget(client: Client): Promise<void> {
     try {
         await client.query("ANALYZE");

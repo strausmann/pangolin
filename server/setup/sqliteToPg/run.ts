@@ -133,6 +133,23 @@ function targetFindings(
         });
 }
 
+// PostgreSQL writes a rejected row into its own log: "DETAIL: Failing row
+// contains (...)". Above the level of an error it logs neither that nor the
+// statement. Only a superuser may set this, the run does not depend on it.
+async function keepRowsOutOfServerLog(run: Run, client: Client): Promise<void> {
+    try {
+        await client.query("SET log_min_messages = fatal");
+        await client.query("SET log_min_error_statement = fatal");
+    } catch (error) {
+        if ((error as { code?: unknown }).code !== "42501") {
+            throw error;
+        }
+        run.err(
+            "warning: not a superuser, so a rejected row can appear with its values in the PostgreSQL server log"
+        );
+    }
+}
+
 // Reads only. Fills run.findings and returns nothing if the schemas are too
 // far apart to look at the data.
 async function check(
@@ -421,6 +438,7 @@ export async function runMigration(
         run.step = CONNECTING;
         client = await deps.connectTarget(options.pgUrl);
         run.step = "preparing the session";
+        await keepRowsOutOfServerLog(run, client);
         await client.query("SET search_path = public");
         await client.query("SET statement_timeout = 0");
 

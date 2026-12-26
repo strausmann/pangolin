@@ -18,19 +18,28 @@ Usage: node dist/migrate-sqlite-to-pg.mjs --sqlite <file> [options]
 
 The target has to be freshly made by the same Pangolin version: run
 dist/migrations.mjs against an empty database first. Tables or columns beyond
-that schema stop the run. Stop Pangolin before you start.
+that schema stop the run. Stop Pangolin and work on a copy of the file. Never
+point the tool at the database file a running Pangolin uses, not even for a dry
+run.
+
+As a superuser the tool keeps rejected rows out of the PostgreSQL server log for
+its session. Another user gets a warning: a rejected row can then appear there
+with its values.
 
   --sqlite <file>         SQLite database, opened read only (required)
   --pg <url>              PostgreSQL connection string. It shows up in the
                           process list: prefer the environment variable
-                          POSTGRES_CONNECTION_STRING
+                          POSTGRES_CONNECTION_STRING. Without sslmode in the
+                          connection string the transfer is not encrypted
   --batch-size <rows>     rows per transaction (default 5000)
   --skip-table <table>    do not copy this table (repeatable)
   --accept-loss <name>    leave out data of a table or table.column that only
                           the source has (repeatable)
   --drop-rows <table>:<CODE>
                           leave out the rows of a table that a data check
-                          reports under CODE (repeatable)
+                          reports under CODE (repeatable). This can remove rows
+                          that restrict access, such as blocking rules: look at
+                          them first
   --truncate              empty the target tables before the copy
   --dry-run               check and count only, write nothing
   --help                  show this text

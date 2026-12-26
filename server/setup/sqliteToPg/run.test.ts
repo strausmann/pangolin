@@ -459,6 +459,19 @@ test("help names every option and warns about --pg", () => {
     }
 });
 
+test("help states what the run does not protect", () => {
+    const text = HELP.replace(/\s+/g, " ");
+    for (const sentence of [
+        "superuser",
+        "server log",
+        "Without sslmode in the connection string the transfer is not encrypted",
+        "can remove rows that restrict access, such as blocking rules",
+        "Never point the tool at the database file a running Pangolin uses, not even for a dry run"
+    ]) {
+        assert.ok(text.includes(sentence), sentence);
+    }
+});
+
 test("a complete run copies, moves sequences, analyzes and recounts", async (t) => {
     const lines = capture(t);
     const world: World = { source: { orgs: 3 }, target: {} };
@@ -880,6 +893,43 @@ test("a required column only the target has stops before a write", async (t) => 
     assert.equal(await runMigration(options, deps), 2);
     assert.match(lines.join("\n"), /REQUIRED_COLUMN.*orgs\.addedLater/);
     assert.deepEqual(writes(statements), []);
+});
+
+test("the server log is told to keep no row before anything is sent", async (t) => {
+    capture(t);
+    const { deps, statements } = fakes({ source: { orgs: 1 }, target: {} });
+    assert.equal(await runMigration(options, deps), 0);
+    assert.deepEqual(statements.slice(0, 2), [
+        "SET log_min_messages = fatal",
+        "SET log_min_error_statement = fatal"
+    ]);
+});
+
+test("without the right to set it, the run goes on and says what follows", async (t) => {
+    const lines = capture(t);
+    const { deps, statements } = fakes({
+        source: { orgs: 1 },
+        target: {},
+        queryError: (sql) =>
+            sql.startsWith("SET log_min") &&
+            Object.assign(new Error("permission denied"), { code: "42501" })
+    });
+    assert.equal(await runMigration(options, deps), 0);
+    const warnings = lines.filter((line) => line.includes("server log"));
+    assert.equal(warnings.length, 1);
+    assert.ok(statements.includes("SET search_path = public"));
+});
+
+test("another failure of that statement ends the run", async (t) => {
+    capture(t);
+    const { deps } = fakes({
+        source: { orgs: 1 },
+        target: {},
+        queryError: (sql) =>
+            sql.startsWith("SET log_min") &&
+            Object.assign(new Error("broken"), { code: "57P01" })
+    });
+    assert.equal(await runMigration(options, deps), 3);
 });
 
 test("a name in an error message cannot forge a line", async (t) => {

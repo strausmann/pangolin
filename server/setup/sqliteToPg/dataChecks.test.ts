@@ -37,9 +37,11 @@ function plan(
     };
 }
 
-// the first check of a code
+// the one check of a code
 function pick(checks: DataCheck[], code: string): DataCheck {
-    return checks.find((check) => check.code === code)!;
+    const found = checks.filter((check) => check.code === code);
+    assert.equal(found.length, 1, code);
+    return found[0];
 }
 
 // the SQL of that check for a table with this one column

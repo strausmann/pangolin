@@ -17,6 +17,19 @@ const LEFT_OUT = [
     "SOURCE_ONLY_TABLE"
 ];
 
+// C0, DEL and C1: a terminal acts on them
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
+
+// Names come from the source file. Shown as \xNN, one in a name cannot move the
+// cursor or start a line of its own.
+export function printable(text: string): string {
+    return text.replace(
+        CONTROL,
+        (character) =>
+            `\\x${character.charCodeAt(0).toString(16).padStart(2, "0")}`
+    );
+}
+
 // Errors first, otherwise in the order they were found.
 export function formatFindings(findings: Finding[]): string {
     return [...findings]
@@ -27,13 +40,16 @@ export function formatFindings(findings: Finding[]): string {
         )
         .map(
             ({ severity, code, message }) =>
-                `${severity.padEnd(7)}  ${code}  ${message}`
+                `${severity.padEnd(7)}  ${code}  ${printable(message)}`
         )
         .join("\n");
 }
 
 // Columns padded to the widest cell, numbers to the right.
-export function formatTable(rows: (string | number)[][]): string {
+export function formatTable(cells: (string | number)[][]): string {
+    const rows = cells.map((row) =>
+        row.map((cell) => (typeof cell === "number" ? cell : printable(cell)))
+    );
     const widths = rows[0].map((_, column) =>
         Math.max(...rows.map((row) => String(row[column] ?? "").length))
     );

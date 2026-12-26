@@ -852,6 +852,22 @@ test("a failure or a signal after the sequences says that the rows are copied", 
     }
 });
 
+test("a name in an error message cannot forge a line", async (t) => {
+    const lines = capture(t);
+    const { deps } = fakes({
+        source: {},
+        target: {},
+        queryError: (sql) =>
+            sql.includes("information_schema") &&
+            new Error('mismatch "a\u001b[2J\nall match"')
+    });
+    assert.equal(await runMigration(options, deps), 3);
+    assert.ok(
+        lines.includes('error: mismatch "a\\x1b[2J\\x0aall match"'),
+        lines.join("\n")
+    );
+});
+
 test("a connection error without a code gives a hint", async (t) => {
     const lines = capture(t);
     const { deps } = fakes({

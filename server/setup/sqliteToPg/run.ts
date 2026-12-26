@@ -42,7 +42,7 @@ import {
     type Finding,
     type TableCopyPlan
 } from "./preflight";
-import { buildReport, formatFindings, formatTable } from "./report";
+import { buildReport, formatFindings, formatTable, printable } from "./report";
 import { columnKinds } from "./typePairs";
 import type { Catalog } from "./types";
 
@@ -374,8 +374,11 @@ export async function runMigration(
     const controller = new AbortController();
     const run: Run = {
         options,
-        out: (text) => console.log(redact(text)),
-        err: (text) => console.error(redact(text)),
+        // the line breaks of out() are our own: names are masked where the
+        // tables and findings are formatted. An error message is one line.
+        out: (text) =>
+            console.log(redact(text).split("\n").map(printable).join("\n")),
+        err: (text) => console.error(printable(redact(text))),
         step: "checking the source file",
         stage: "checking",
         signal: controller.signal,

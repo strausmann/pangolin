@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Finding } from "./preflight";
-import { buildReport, formatFindings } from "./report";
+import { buildReport, formatFindings, formatTable } from "./report";
 
 const row = (
     table: string,
@@ -70,6 +70,20 @@ test("an error finding makes the report fail although the counts match", () => {
     );
     assert.equal(report.ok, false);
     assert.match(report.text, /sites: 0 rows inserted/);
+});
+
+// a name from a tampered source: clear the screen, then a line of its own
+const FORGED = "t\u001b[2J\r\nall 90 tables match\u009b\u007f\u0000";
+const MASKED = "t\\x1b[2J\\x0d\\x0aall 90 tables match\\x9b\\x7f\\x00";
+
+test("control characters are shown, not written to the terminal", () => {
+    assert.equal(
+        formatFindings([finding("A", "error", `table ${FORGED} is missing`)]),
+        `error    A  table ${MASKED} is missing`
+    );
+    assert.equal(formatTable([["table"], [FORGED]]), `table\n${MASKED}`);
+    const report = buildReport([row(FORGED, 1, 0, 1)], []);
+    assert.equal(report.text.split("\n").length, 3);
 });
 
 test("findings are listed errors first", () => {

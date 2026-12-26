@@ -279,12 +279,30 @@ test("pg rows become columns, keys and partial or expression uniques", async () 
                 {
                     table_name: "a",
                     columns: ["name"],
-                    predicate: "(id = 1)"
+                    predicate: "(id = 1)",
+                    is_unique: true,
+                    is_primary: false
                 },
                 {
                     table_name: "a",
                     columns: ["(expression)", "id"],
-                    predicate: null
+                    predicate: null,
+                    is_unique: true,
+                    is_primary: false
+                },
+                {
+                    table_name: "a",
+                    columns: ["id", "name"],
+                    predicate: null,
+                    is_unique: true,
+                    is_primary: true
+                },
+                {
+                    table_name: "a",
+                    columns: ["name", "identity"],
+                    predicate: null,
+                    is_unique: false,
+                    is_primary: false
                 }
             ];
         }
@@ -323,6 +341,8 @@ test("pg rows become columns, keys and partial or expression uniques", async () 
             { columns: ["name"], where: "(id = 1)" },
             { columns: ["(expression)", "id"] }
         ],
+        // every btree index, without expressions
+        indexes: [["name"], ["id"], ["id", "name"], ["name", "identity"]],
         foreignKeys: [
             { columns: ["name", "id"], refTable: "p", refColumns: ["y", "x"] }
         ]

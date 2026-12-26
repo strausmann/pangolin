@@ -155,6 +155,49 @@ const mixed = plan("t", [
 
 // one call per row: the separator is ASCII, so no two values can complete each
 // other's bytes
+test("values too long for an index row of the target are a warning", () => {
+    const indexed = plan("t", [column("a", "text"), column("b", "int4")], {
+        indexes: [["a", "b"]]
+    });
+    const checks = buildDataChecks([indexed]).filter(
+        ({ code }) => code === "INDEX_ROW_TOO_LONG"
+    );
+    assert.equal(
+        checks[0].scan!.condition,
+        `coalesce(octet_length("t"."a"), 0) + coalesce(octet_length("t"."b"), 0) > 2700`
+    );
+    const findings = runDataChecks(
+        database((sql) =>
+            sql.includes("pragma_foreign_key_check")
+                ? { n: 0, other: 0 }
+                : Object.fromEntries(
+                      Array.from(sql.matchAll(/ AS (n\d+)/g), ([, name]) => [
+                          name,
+                          sql
+                              .split(` AS ${name}`)[0]
+                              .split("count(*) FILTER")
+                              .at(-1)!
+                              .includes("octet_length")
+                              ? 3
+                              : 0
+                      ])
+                  )
+        ),
+        buildDataChecks([indexed])
+    );
+    assert.deepEqual(findings, [
+        {
+            code: "INDEX_ROW_TOO_LONG",
+            severity: "warning",
+            table: "t",
+            column: "a, b",
+            count: 3,
+            message:
+                "t.a, b: 3 rows may be too long for an index of the target (about 2700 bytes): the copy would end with 54000"
+        }
+    ]);
+});
+
 test("INVALID_UTF8 hands the text values of a row to one call", () => {
     const checks = buildDataChecks([mixed]).filter(
         ({ code }) => code === "INVALID_UTF8"

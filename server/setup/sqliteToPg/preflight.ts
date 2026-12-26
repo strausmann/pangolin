@@ -38,6 +38,8 @@ export type TableCopyPlan = {
     // from the Drizzle catalog: predicates are SQLite text, table-qualified
     uniques: UniqueMeta[];
     foreignKeys: ForeignKeyMeta[];
+    // indexes of the target whose row a long text can overflow
+    indexes?: string[][];
 };
 
 export const JOURNAL = "versionMigrations";
@@ -512,12 +514,25 @@ export function planCopy(input: {
                 );
             }
         }
+        const indexes = new Map(
+            (target.indexes ?? [])
+                .filter(
+                    (names) =>
+                        isCopied(names) &&
+                        names.some(
+                            (name) =>
+                                kinds.get(columnKey(table, name)) === "text"
+                        )
+                )
+                .map((names) => [JSON.stringify(names), names])
+        );
         plans.push({
             table,
             columns,
             primaryKey: target.primaryKey,
             uniques: uniques.filter((unique) => isCopied(unique.columns)),
-            foreignKeys
+            foreignKeys,
+            ...(indexes.size > 0 && { indexes: [...indexes.values()] })
         });
     }
     return { plans, findings };

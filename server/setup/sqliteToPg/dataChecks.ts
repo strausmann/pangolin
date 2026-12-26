@@ -17,6 +17,8 @@ export type DataCheck = {
     // for a check over whole rows: the checks per column that name the columns,
     // run only if it finds a row
     perColumn?: DataCheck[];
+    // rows the copy may or may not take: reported, but no reason to stop
+    warning?: boolean;
     // named parameters of sql, condition and kept
     params?: Params;
 };
@@ -53,6 +55,10 @@ const PROBLEMS: Record<string, string> = {
 // below REAL_UNDERFLOW (but not zero) to zero, and both are errors.
 const REAL_OVERFLOW = 3.402823567797335e38;
 const REAL_UNDERFLOW = 7.006492321624085e-46;
+
+// PostgreSQL takes 2704 bytes in one row of a btree index, its own header
+// included. A long value is compressed first, so this is only "may".
+const INDEX_ROW_BYTES = 2700;
 
 // SQLite stores whatever bytes it was given as text, and has no function that
 // tells whether they are UTF-8.
@@ -316,7 +322,25 @@ export function rowChecks(
             );
         }
     );
-    return [...values, ...encoding, ...orphans];
+    const tooLong = (
+        wanted("INDEX_ROW_TOO_LONG") ? (plan.indexes ?? []) : []
+    ).map((names): DataCheck => {
+        const bytes = names
+            .map(
+                (name) =>
+                    `coalesce(octet_length(${from}.${quoteIdent(name)}), 0)`
+            )
+            .join(" + ");
+        return {
+            ...rowCheck(
+                "INDEX_ROW_TOO_LONG",
+                names.join(", "),
+                `${bytes} > ${INDEX_ROW_BYTES}`
+            ),
+            warning: true
+        };
+    });
+    return [...values, ...encoding, ...tooLong, ...orphans];
 }
 
 export function tableChecks(
@@ -411,7 +435,17 @@ export function runDataChecks(db: Database, checks: DataCheck[]): Finding[] {
               });
         const name = column === undefined ? table : `${table}.${column}`;
         const extra = column === undefined ? {} : { column };
-        if (row.n > 0) {
+        if (row.n > 0 && check.warning) {
+            findings.push(
+                finding(
+                    code,
+                    "warning",
+                    table,
+                    `${name}: ${row.n} rows may be too long for an index of the target (about ${INDEX_ROW_BYTES} bytes): the copy would end with 54000`,
+                    { ...extra, count: row.n }
+                )
+            );
+        } else if (row.n > 0) {
             const problem =
                 code === "DUPLICATE_KEY" ||
                 code === "ORPHAN" ||

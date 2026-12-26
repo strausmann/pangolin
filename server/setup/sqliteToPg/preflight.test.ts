@@ -389,6 +389,31 @@ test("copy plan contains only the column intersection", () => {
     ]);
 });
 
+test("copy plan takes the indexes of the target that it can measure", () => {
+    const columns = [
+        column("id", "integer"),
+        column("code", "text"),
+        column("name", "text")
+    ];
+    const target: TableMeta = {
+        ...table("a", columns),
+        indexes: [["id"], ["code"], ["name", "id"], ["code"], ["pgOnly"], []]
+    };
+    const { plans } = planCopy({
+        ...input({
+            pgLive: catalog(target),
+            sqliteLive: catalog(live("a", "id", "code", "name"))
+        }),
+        kinds: new Map<string, ColumnKind>([
+            [columnKey("a", "id"), "int4"],
+            [columnKey("a", "code"), "text"],
+            [columnKey("a", "name"), "text"]
+        ])
+    });
+    // once each, and only where a text column can make the row too long
+    assert.deepEqual(plans[0].indexes, [["code"], ["name", "id"]]);
+});
+
 test("copy plan takes uniques from the drizzle catalog", () => {
     const where = `"a"."kind" = 'user'`;
     const expected = {

@@ -251,7 +251,9 @@ function fakes(world: World) {
                         table.uniques.map((unique) => ({
                             table_name: table.name,
                             columns: unique.columns,
-                            predicate: unique.where ?? null
+                            predicate: unique.where ?? null,
+                            is_unique: true,
+                            is_primary: false
                         }))
                     )
                 );

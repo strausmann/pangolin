@@ -167,8 +167,9 @@ export async function introspectPg(client: Client): Promise<Catalog> {
         }
     }
 
-    // Unique constraints are unique indexes too, so pg_index covers both.
-    const uniques = await client.query(
+    // Unique constraints are unique indexes too, so pg_index covers both. Only
+    // a btree can be unique, and only it limits the length of a value.
+    const indexes = await client.query(
         `SELECT t.relname AS table_name,
             ARRAY(SELECT coalesce(a.attname::text, '(expression)')
                   FROM unnest(i.indkey::int2[])
@@ -177,19 +178,30 @@ export async function introspectPg(client: Client): Promise<Catalog> {
                     ON a.attrelid = i.indrelid AND a.attnum = k.attnum
                   WHERE k.position <= i.indnkeyatts
                   ORDER BY k.position) AS columns,
-            pg_get_expr(i.indpred, i.indrelid) AS predicate
+            pg_get_expr(i.indpred, i.indrelid) AS predicate,
+            i.indisunique AS is_unique, i.indisprimary AS is_primary
          FROM pg_index i
          JOIN pg_class t ON t.oid = i.indrelid
          JOIN pg_class x ON x.oid = i.indexrelid
+         JOIN pg_am m ON m.oid = x.relam
          WHERE t.relnamespace = 'public'::regnamespace
-           AND i.indisunique AND NOT i.indisprimary
+           AND m.amname = 'btree'
          ORDER BY t.relname, x.relname`
     );
-    for (const row of uniques.rows) {
-        catalog.get(row.table_name)?.uniques.push({
-            columns: row.columns,
-            ...(row.predicate !== null && { where: row.predicate })
-        });
+    for (const row of indexes.rows) {
+        const table = catalog.get(row.table_name);
+        if (!table) {
+            continue;
+        }
+        (table.indexes ??= []).push(
+            row.columns.filter((name: string) => name !== "(expression)")
+        );
+        if (row.is_unique && !row.is_primary) {
+            table.uniques.push({
+                columns: row.columns,
+                ...(row.predicate !== null && { where: row.predicate })
+            });
+        }
     }
     return catalog;
 }

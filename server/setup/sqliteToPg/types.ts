@@ -33,6 +33,8 @@ export type TableMeta = {
     primaryKey: string[];
     uniques: UniqueMeta[];
     foreignKeys: ForeignKeyMeta[];
+    // the columns of every btree index of a live PostgreSQL table
+    indexes?: string[][];
 };
 
 export type Catalog = Map<string, TableMeta>;

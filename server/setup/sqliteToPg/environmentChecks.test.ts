@@ -46,13 +46,24 @@ function source(rows: unknown[] | Error): Database {
     } as unknown as Database;
 }
 
-test("wal journal mode is SOURCE_WAL", () => {
-    const mode = (value: string) =>
-        codes(checkJournalMode(source([{ journal_mode: value }])));
-    assert.deepEqual(mode("wal"), [
-        { code: "SOURCE_WAL", severity: "error", table: "" }
-    ]);
-    assert.deepEqual(mode("delete"), []);
+test("a header that says WAL is SOURCE_WAL", () => {
+    const header = (write: number, read: number, magic = "SQLite format 3") => {
+        const bytes = Buffer.alloc(20);
+        bytes.write(`${magic}\0`, "latin1");
+        bytes[18] = write;
+        bytes[19] = read;
+        return bytes;
+    };
+    const check = (bytes: Buffer) =>
+        codes(checkJournalMode("/data/db.sqlite", () => bytes));
+    const wal = [{ code: "SOURCE_WAL", severity: "error", table: "" }];
+    assert.deepEqual(check(header(2, 2)), wal);
+    assert.deepEqual(check(header(2, 1)), wal);
+    assert.deepEqual(check(header(1, 2)), wal);
+    assert.deepEqual(check(header(1, 1)), []);
+    // not a database: opening it reports that
+    assert.deepEqual(check(header(2, 2, "SQLite format 4")), []);
+    assert.deepEqual(check(Buffer.alloc(0)), []);
 });
 
 test("non empty wal file is SOURCE_HOT_JOURNAL", () => {

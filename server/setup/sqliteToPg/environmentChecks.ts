@@ -1,6 +1,6 @@
 // Checks of the source file and the target database before a row is written.
 // Messages name tables and counts, never a value from a data row.
-import { realpathSync, statSync } from "node:fs";
+import { closeSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import type { Database } from "better-sqlite3";
 import type { Client } from "pg";
 import { finding, isIgnored, JOURNAL, type Finding } from "./preflight";
@@ -21,9 +21,33 @@ export function checkEncoding(db: Database): Finding[] {
     ];
 }
 
-export function checkJournalMode(db: Database): Finding[] {
-    const [row] = db.pragma("journal_mode") as { journal_mode: string }[];
-    if (row.journal_mode.toLowerCase() !== "wal") {
+// The first bytes of a database file: a magic string, then at 18 and 19 the
+// versions needed to write and read it, where 2 stands for WAL.
+const HEADER_MAGIC = "SQLite format 3\0";
+const HEADER_LENGTH = 20;
+const WAL_VERSION = 2;
+
+function fileHeader(path: string): Buffer {
+    const header = Buffer.alloc(HEADER_LENGTH);
+    const file = openSync(path, "r");
+    try {
+        return header.subarray(0, readSync(file, header, 0, HEADER_LENGTH, 0));
+    } finally {
+        closeSync(file);
+    }
+}
+
+// Read from the header, not asked from SQLite: a WAL database on a read only
+// mount cannot be opened at all, so PRAGMA journal_mode would never answer.
+export function checkJournalMode(
+    path: string,
+    readHeader: (path: string) => Buffer = fileHeader
+): Finding[] {
+    const header = readHeader(path);
+    const isDatabase =
+        header.length === HEADER_LENGTH &&
+        header.toString("latin1", 0, HEADER_MAGIC.length) === HEADER_MAGIC;
+    if (!isDatabase || ![header[18], header[19]].includes(WAL_VERSION)) {
         return [];
     }
     return [

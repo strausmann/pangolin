@@ -651,6 +651,28 @@ test("a journal next to the source stops before it is opened", async (t) => {
     assert.deepEqual(statements, []);
 });
 
+// opening a WAL database on a read only mount fails, so the header has to say it
+test("a source in WAL mode stops before it is opened", async (t) => {
+    const lines = capture(t);
+    const file = join(directory, "wal.sqlite");
+    writeFileSync(file, sqliteHeader(2));
+    const { deps, sourceLog, statements } = fakes({ source: {}, target: {} });
+    assert.equal(await runMigration({ ...options, sqlitePath: file }, deps), 2);
+    assert.match(lines.join("\n"), /SOURCE_WAL/);
+    assert.match(lines.join("\n"), /nothing was written/);
+    assert.deepEqual(sourceLog, []);
+    assert.deepEqual(statements, []);
+});
+
+// the first 100 bytes of a database file; 1 is a rollback journal, 2 is WAL
+function sqliteHeader(version: number): Buffer {
+    const header = Buffer.alloc(100);
+    header.write("SQLite format 3\0", "latin1");
+    header[18] = version;
+    header[19] = version;
+    return header;
+}
+
 test("a failing close does not change the exit code", async (t) => {
     capture(t);
     const world: World = { source: {}, target: {}, closeError: true };

@@ -141,11 +141,7 @@ async function check(
     const { options, findings } = run;
     run.step = "checking the source and the target";
     run.out("checking the schemas");
-    findings.push(
-        ...checkEncoding(db),
-        ...checkJournalMode(db),
-        ...checkIntegrity(db)
-    );
+    findings.push(...checkEncoding(db), ...checkIntegrity(db));
     await pause(run.signal);
     const sqliteLive = introspectSqlite(db);
     const pgLive = await introspectPg(client);
@@ -400,7 +396,10 @@ export async function runMigration(
     const unlisten = listen(controller);
     try {
         // before the file is opened, which may try to recover it
-        run.findings.push(...checkHotJournal(options.sqlitePath));
+        run.findings.push(
+            ...checkHotJournal(options.sqlitePath),
+            ...checkJournalMode(options.sqlitePath)
+        );
         if (hasError(run.findings)) {
             return refuse();
         }

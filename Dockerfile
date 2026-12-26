@@ -18,6 +18,14 @@ COPY . .
 
 ARG BUILD=oss
 ARG DATABASE=sqlite
+# The release workflow writes the version into consts.ts before it builds. A
+# build outside of it can name the version here; without it nothing changes.
+ARG APP_VERSION=""
+
+RUN if [ -n "$APP_VERSION" ]; then \
+      sed -i "s/export const APP_VERSION = \".*\";/export const APP_VERSION = \"$APP_VERSION\";/" server/lib/consts.ts && \
+      grep -qF "APP_VERSION = \"$APP_VERSION\";" server/lib/consts.ts; \
+    fi
 
 RUN if [ "$BUILD" = "oss" ]; then rm -rf server/private; fi && \
     npm run set:$DATABASE && \
@@ -25,6 +33,7 @@ RUN if [ "$BUILD" = "oss" ]; then rm -rf server/private; fi && \
     npm run db:generate && \
     npm run build && \
     npm run build:cli && \
+    npm run build:sqlite-to-pg && \
     test -f dist/server.mjs
 
 # Instead of shipping the full production node_modules (most of which is UI-only
@@ -32,7 +41,7 @@ RUN if [ "$BUILD" = "oss" ]; then rm -rf server/private; fi && \
 # load, merged with the node_modules Next.js traced for its standalone server.
 # Pruning first keeps dev dependencies out of the trace.
 RUN npm prune --omit=dev && \
-    node trace-deps.mjs -o .next/standalone dist/server.mjs dist/migrations.mjs dist/cli.mjs
+    node trace-deps.mjs -o .next/standalone dist/server.mjs dist/migrations.mjs dist/cli.mjs dist/migrate-sqlite-to-pg.mjs
 
 # Create placeholder files for MaxMind databases to avoid COPY errors
 # Real files should be present for saas builds, placeholders for oss builds

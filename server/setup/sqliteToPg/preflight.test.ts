@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Database } from "better-sqlite3";
 import {
+    checkRequiredColumns,
     checkSchema,
     checkSourceVersion,
     planCopy,
@@ -624,6 +625,33 @@ test("accept-loss of table.column does not accept a table of that name", () => {
     );
 });
 
+test("a required target column the source lacks is an error", () => {
+    const pg = table("a", [
+        column("id", "integer", { notNull: true }),
+        column("required", "text", { notNull: true }),
+        column("defaulted", "text", { notNull: true, hasDefault: true }),
+        column("generated", "integer", { notNull: true, autoIncrement: true }),
+        column("optional", "text")
+    ]);
+    const check = (skipTables: string[]) =>
+        codes(
+            checkRequiredColumns(
+                catalog(pg, live("pgOnly", "id")),
+                catalog(live("a", "id")),
+                skipTables
+            )
+        );
+    assert.deepEqual(check([]), [
+        {
+            code: "REQUIRED_COLUMN",
+            severity: "error",
+            table: "a",
+            column: "required"
+        }
+    ]);
+    assert.deepEqual(check(["a"]), []);
+});
+
 const skipParent = (references: number, skipTables: string[]) => {
     const child = {
         ...live("child", "parentId"),
@@ -784,6 +812,7 @@ test("ERROR_CODES holds the codes of the whole tool once", () => {
             "NUL_CHARACTER",
             "ORPHAN",
             "PRIMARY_KEY_MISMATCH",
+            "REQUIRED_COLUMN",
             "SKIPPED_PARENT",
             "SOURCE_FOREIGN_KEY",
             "SOURCE_HOT_JOURNAL",

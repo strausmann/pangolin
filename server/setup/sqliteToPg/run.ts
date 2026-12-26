@@ -34,6 +34,7 @@ import {
     readTargetCounts
 } from "./introspect";
 import {
+    checkRequiredColumns,
     checkSchema,
     checkSourceVersion,
     finding,
@@ -157,6 +158,7 @@ async function check(
         ...checkWithoutRowid(db, copied),
         ...(await checkTargetJournal(client)),
         ...checkSchema(pgExpected, pgLive, "pg"),
+        ...checkRequiredColumns(pgLive, sqliteLive, options.skipTables),
         ...checkSchema(sqliteExpected, sqliteLive, "sqlite")
     );
     run.step = "reading the migration journal of the source";

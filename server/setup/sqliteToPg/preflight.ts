@@ -304,6 +304,38 @@ function countOf(counts: Map<string, number>, key: string): number {
     return count;
 }
 
+// A column of the target that the copy cannot fill: the first insert would fail,
+// after the target may have been emptied. Looks at the live schemas, so it says
+// this even when the schema checks already failed.
+export function checkRequiredColumns(
+    target: Catalog,
+    source: Catalog,
+    skipTables: string[]
+): Finding[] {
+    const findings: Finding[] = [];
+    for (const { name: table, columns } of target.values()) {
+        const other = source.get(table);
+        if (!other || isIgnored(table) || skipTables.includes(table)) {
+            continue;
+        }
+        const names = new Set(other.columns.map(({ name }) => name));
+        for (const { name, notNull, hasDefault, autoIncrement } of columns) {
+            if (notNull && !hasDefault && !autoIncrement && !names.has(name)) {
+                findings.push(
+                    finding(
+                        "REQUIRED_COLUMN",
+                        "error",
+                        table,
+                        `${table}.${name} is NOT NULL without a default in the target and not in the source`,
+                        { column: name }
+                    )
+                );
+            }
+        }
+    }
+    return findings;
+}
+
 // The options name a column as table.column, so a dot inside a name would make
 // them ambiguous. Pangolin has no such name.
 function checkDottedNames(source: Catalog): Finding[] {

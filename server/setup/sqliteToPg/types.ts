@@ -48,6 +48,7 @@ export const ERROR_CODES = [
     "TYPE_MISMATCH",
     "NOT_NULL_MISMATCH",
     "PRIMARY_KEY_MISMATCH",
+    "REQUIRED_COLUMN",
     "UNEXPECTED_UNIQUE",
     // errors in the PostgreSQL target, warnings in the SQLite source
     "EXTRA_TABLE",

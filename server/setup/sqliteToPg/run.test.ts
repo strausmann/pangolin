@@ -71,6 +71,8 @@ type World = {
     connectError?: unknown;
     queryError?: (sql: string) => unknown;
     closeError?: boolean;
+    // a NOT NULL column without default that only the target has
+    requiredColumn?: [string, string];
 };
 
 function fakes(world: World) {
@@ -191,21 +193,34 @@ function fakes(world: World) {
                 rowCount: number | null = null
             ) => ({ rows, rowCount });
             if (sql.includes("information_schema.columns")) {
-                return answer(
-                    tables.flatMap((table) =>
-                        table.columns.map((column) => ({
-                            table_name: table.name,
-                            column_name: column.name,
-                            data_type: PG_TYPES[column.type],
-                            is_nullable: column.notNull ? "NO" : "YES",
-                            column_default: column.type.includes("Serial")
-                                ? "nextval('sequence')"
-                                : null,
-                            is_identity: "NO",
-                            character_maximum_length: column.maxLength ?? null
-                        }))
-                    )
+                const columns = tables.flatMap((table) =>
+                    table.columns.map((column) => ({
+                        table_name: table.name,
+                        column_name: column.name,
+                        data_type: PG_TYPES[column.type],
+                        is_nullable: column.notNull ? "NO" : "YES",
+                        column_default: column.type.includes("Serial")
+                            ? "nextval('sequence')"
+                            : column.hasDefault
+                              ? "default"
+                              : null,
+                        is_identity: "NO",
+                        character_maximum_length: column.maxLength ?? null
+                    }))
                 );
+                if (world.requiredColumn) {
+                    const [table_name, column_name] = world.requiredColumn;
+                    columns.push({
+                        table_name,
+                        column_name,
+                        data_type: "text",
+                        is_nullable: "NO",
+                        column_default: null,
+                        is_identity: "NO",
+                        character_maximum_length: null
+                    });
+                }
+                return answer(columns);
             }
             if (sql.includes("c.contype IN ('p', 'f')")) {
                 return answer(
@@ -850,6 +865,18 @@ test("a failure or a signal after the sequences says that the rows are copied", 
         );
         assert.doesNotMatch(output, /incomplete/);
     }
+});
+
+test("a required column only the target has stops before a write", async (t) => {
+    const lines = capture(t);
+    const { deps, statements } = fakes({
+        source: { orgs: 1 },
+        target: {},
+        requiredColumn: ["orgs", "addedLater"]
+    });
+    assert.equal(await runMigration(options, deps), 2);
+    assert.match(lines.join("\n"), /REQUIRED_COLUMN.*orgs\.addedLater/);
+    assert.deepEqual(writes(statements), []);
 });
 
 test("a name in an error message cannot forge a line", async (t) => {

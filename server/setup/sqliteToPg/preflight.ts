@@ -523,6 +523,9 @@ export function planCopy(input: {
     return { plans, findings };
 }
 
+// The newest script of server/setup/scriptsSqlite; a test keeps it in step.
+export const LAST_SCRIPT_VERSION = "1.28.2";
+
 export function checkSourceVersion(
     db: Database,
     appVersion: string
@@ -530,19 +533,28 @@ export function checkSourceVersion(
     const rows = db.prepare(`SELECT version FROM "${JOURNAL}"`).all() as {
         version: string;
     }[];
+    const journalFinding = (code: string, message: string) => [
+        finding(code, "warning", JOURNAL, message)
+    ];
     const newer = rows.some(
         ({ version }) =>
             !semver.valid(version) || semver.gt(version, appVersion)
     );
-    if (!newer) {
+    if (newer) {
+        return journalFinding(
+            "SOURCE_NEWER",
+            `the source was migrated by a version newer than ${appVersion}`
+        );
+    }
+    // coerce drops "-rc.1": Pangolin counts a release candidate as its release
+    const migrated = rows.some(({ version }) =>
+        semver.gte(semver.coerce(version)!, LAST_SCRIPT_VERSION)
+    );
+    if (migrated) {
         return [];
     }
-    return [
-        finding(
-            "SOURCE_NEWER",
-            "warning",
-            JOURNAL,
-            `the source was migrated by a version newer than ${appVersion}`
-        )
-    ];
+    return journalFinding(
+        "SOURCE_OLDER",
+        `the source was not migrated up to ${LAST_SCRIPT_VERSION}: start the current Pangolin once on SQLite first`
+    );
 }

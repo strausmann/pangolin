@@ -1,10 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
+import semver from "semver";
 import type { Database } from "better-sqlite3";
 import {
     checkRequiredColumns,
     checkSchema,
     checkSourceVersion,
+    LAST_SCRIPT_VERSION,
     planCopy,
     type Finding
 } from "./preflight";
@@ -789,6 +793,37 @@ test("a source journal newer than the tool is a warning", () => {
             table: "versionMigrations"
         }
     ]);
+});
+
+test("a source journal older than the last known script is a warning", () => {
+    const check = (...versions: string[]) =>
+        codes(
+            checkSourceVersion(
+                source(versions.map((version) => ({ version }))),
+                "1.28.3"
+            )
+        );
+    const older = [
+        {
+            code: "SOURCE_OLDER",
+            severity: "warning",
+            table: "versionMigrations"
+        }
+    ];
+    assert.deepEqual(check("1.0.0", "1.28.0"), older);
+    assert.deepEqual(check(), older);
+    // a release candidate of the script version has run that script
+    assert.deepEqual(check(`${LAST_SCRIPT_VERSION}-rc.1`), []);
+    assert.deepEqual(check("1.0.0", LAST_SCRIPT_VERSION), []);
+});
+
+// the script list cannot be imported: importing it runs the migrations
+test("the last known script is the newest one in the repository", () => {
+    const versions = readdirSync(join(import.meta.dirname, "../scriptsSqlite"))
+        .filter((name) => name.endsWith(".ts"))
+        .map((name) => semver.coerce(name.replace(/\.ts$/, ""))!.version)
+        .sort(semver.rcompare);
+    assert.equal(LAST_SCRIPT_VERSION, versions[0]);
 });
 
 test("ERROR_CODES holds the codes of the whole tool once", () => {

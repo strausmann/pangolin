@@ -136,7 +136,7 @@ function fakes(world: World) {
                         }));
                     }
                     if (sql.includes(`FROM "versionMigrations"`)) {
-                        return [{ version: "1.0.0" }];
+                        return [{ version: "1.28.3" }];
                     }
                     if (sql.includes("AS id")) {
                         return (world.excludedIds ?? []).map((id) => ({ id }));

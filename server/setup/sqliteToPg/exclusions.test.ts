@@ -32,7 +32,9 @@ function excludedRows(sql: string, params: Params, rowid: string): Set<number> {
         return new Set();
     }
     const name = sql.slice(at + start.length).match(/^\w+/)![0];
-    assert.ok(params[name], `no value for @${name}`);
+    if (!params[name]) {
+        throw new Error(`no value for @${name}`);
+    }
     return ids(params[name]);
 }
 

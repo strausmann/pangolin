@@ -36,85 +36,100 @@ function plan(
     };
 }
 
-function only(checks: DataCheck[], code: string): DataCheck {
-    const found = checks.filter((check) => check.code === code);
-    assert.equal(found.length, 1, `${code}: ${found.length} checks`);
-    return found[0];
+// the first check of a code
+function pick(checks: DataCheck[], code: string): DataCheck {
+    return checks.find((check) => check.code === code)!;
 }
 
-function valueCheck(code: string, entry: Column): DataCheck {
-    const check = only(buildDataChecks([plan("t", [entry])]), code);
-    assert.equal(check.table, "t");
-    assert.equal(check.column, entry.name);
-    assert.match(check.sql, /^SELECT count\(\*\) AS n FROM "t" WHERE /);
-    return check;
+// the SQL of that check for a table with this one column
+function sqlFor(code: string, entry: Column): string {
+    return pick(buildDataChecks([plan("t", [entry])]), code).sql;
 }
 
-function hasText(sql: string, part: string): void {
-    assert.ok(sql.includes(part), `${part} is not part of: ${sql}`);
-}
+test("every value check counts the rows of its table and names the column", () => {
+    const entry = column("c", "bool", { notNull: true, maxLength: 1 });
+    const values = buildDataChecks([plan("t", [entry])]).filter(
+        (check) => check.code !== "SOURCE_FOREIGN_KEY"
+    );
+    assert.deepEqual(
+        values.map(({ code, table, column }) => [code, table, column]),
+        [
+            ["BAD_BOOLEAN", "t", "c"],
+            ["TOO_LONG", "t", "c"],
+            ["NULL_IN_NOT_NULL", "t", "c"]
+        ]
+    );
+    for (const { sql } of values) {
+        assert.match(sql, /^SELECT count\(\*\) AS n FROM "t" WHERE /);
+    }
+});
 
 test("BAD_BOOLEAN accepts only the integers 0 and 1", () => {
-    const { sql } = valueCheck("BAD_BOOLEAN", column("c", "bool"));
-    hasText(sql, `typeof("t"."c") NOT IN ('null', 'integer')`);
-    hasText(sql, `"t"."c" NOT IN (0, 1)`);
+    const sql = sqlFor("BAD_BOOLEAN", column("c", "bool"));
+    assert.ok(sql.includes(`typeof("t"."c") NOT IN ('null', 'integer')`), sql);
+    assert.ok(sql.includes(`"t"."c" NOT IN (0, 1)`), sql);
 });
 
 test("BAD_INT4 checks the storage class and both bounds", () => {
-    const { sql } = valueCheck("BAD_INT4", column("c", "int4"));
-    hasText(sql, `typeof("t"."c") NOT IN ('null', 'integer')`);
-    hasText(sql, `"t"."c" NOT BETWEEN -2147483648 AND 2147483647`);
+    const sql = sqlFor("BAD_INT4", column("c", "int4"));
+    assert.ok(sql.includes(`typeof("t"."c") NOT IN ('null', 'integer')`), sql);
+    assert.ok(
+        sql.includes(`"t"."c" NOT BETWEEN -2147483648 AND 2147483647`),
+        sql
+    );
 });
 
 test("BAD_INT8 checks the storage class", () => {
-    const { sql } = valueCheck("BAD_INT8", column("c", "int8"));
-    hasText(sql, `typeof("t"."c") NOT IN ('null', 'integer')`);
+    const sql = sqlFor("BAD_INT8", column("c", "int8"));
+    assert.ok(sql.includes(`typeof("t"."c") NOT IN ('null', 'integer')`), sql);
 });
 
 test("BAD_REAL accepts integers and reals", () => {
-    const { sql } = valueCheck("BAD_REAL", column("c", "real"));
-    hasText(sql, `typeof("t"."c") NOT IN ('null', 'integer', 'real')`);
+    const sql = sqlFor("BAD_REAL", column("c", "real"));
+    assert.ok(
+        sql.includes(`typeof("t"."c") NOT IN ('null', 'integer', 'real')`),
+        sql
+    );
 });
 
 test("BAD_REAL covers overflow and underflow of a PostgreSQL real", () => {
-    const { sql } = valueCheck("BAD_REAL", column("c", "real"));
-    hasText(sql, `"t"."c" >= 3.402823567797335e+38`);
-    hasText(sql, `"t"."c" <= -3.402823567797335e+38`);
+    const sql = sqlFor("BAD_REAL", column("c", "real"));
+    assert.ok(sql.includes(`"t"."c" >= 3.402823567797335e+38`), sql);
+    assert.ok(sql.includes(`"t"."c" <= -3.402823567797335e+38`), sql);
     // zero is fine, anything else that close to it rounds to zero
-    hasText(
-        sql,
-        `("t"."c" <> 0 AND "t"."c" > -7.006492321624085e-46 AND "t"."c" < 7.006492321624085e-46)`
+    assert.ok(
+        sql.includes(
+            `("t"."c" <> 0 AND "t"."c" > -7.006492321624085e-46 AND "t"."c" < 7.006492321624085e-46)`
+        ),
+        sql
     );
     // abs() would fail on the smallest integer
     assert.doesNotMatch(sql, /abs\(/);
 });
 
 test("BAD_TEXT looks for blobs", () => {
-    const { sql } = valueCheck("BAD_TEXT", column("c", "text"));
-    hasText(sql, `typeof("t"."c") = 'blob'`);
+    const sql = sqlFor("BAD_TEXT", column("c", "text"));
+    assert.ok(sql.includes(`typeof("t"."c") = 'blob'`), sql);
 });
 
 test("NUL_CHARACTER looks for a zero byte in text", () => {
-    const { sql } = valueCheck("NUL_CHARACTER", column("c", "text"));
-    hasText(sql, `instr("t"."c", char(0)) > 0`);
+    const sql = sqlFor("NUL_CHARACTER", column("c", "text"));
+    assert.ok(sql.includes(`instr("t"."c", char(0)) > 0`), sql);
 });
 
 test("TOO_LONG compares with the maximum length", () => {
-    const { sql } = valueCheck(
-        "TOO_LONG",
-        column("c", "text", { maxLength: 17 })
-    );
-    hasText(sql, `length("t"."c") > 17`);
+    const sql = sqlFor("TOO_LONG", column("c", "text", { maxLength: 17 }));
+    assert.ok(sql.includes(`length("t"."c") > 17`), sql);
     const unbounded = buildDataChecks([plan("t", [column("c", "text")])]);
     assert.ok(!unbounded.some((check) => check.code === "TOO_LONG"));
 });
 
 test("NULL_IN_NOT_NULL covers only NOT NULL columns", () => {
-    const { sql } = valueCheck(
+    const sql = sqlFor(
         "NULL_IN_NOT_NULL",
         column("c", "text", { notNull: true })
     );
-    hasText(sql, `"t"."c" IS NULL`);
+    assert.ok(sql.includes(`"t"."c" IS NULL`), sql);
     const nullable = buildDataChecks([plan("t", [column("c", "text")])]);
     assert.ok(!nullable.some((check) => check.code === "NULL_IN_NOT_NULL"));
 });
@@ -141,10 +156,15 @@ test("DUPLICATE_KEY groups the primary key and every unique", () => {
         checks.map((check) => check.column),
         ["a", "a, b"]
     );
-    hasText(checks[1].sql, `"t"."a" IS NOT NULL AND "t"."b" IS NOT NULL`);
-    hasText(checks[1].sql, `GROUP BY "t"."a" COLLATE BINARY, "t"."b" COLLATE`);
-    hasText(checks[1].sql, "HAVING count(*) > 1");
-    hasText(checks[1].sql, `sum("size" - 1)`);
+    const { sql } = checks[1];
+    for (const part of [
+        `"t"."a" IS NOT NULL AND "t"."b" IS NOT NULL`,
+        `GROUP BY "t"."a" COLLATE BINARY, "t"."b" COLLATE`,
+        "HAVING count(*) > 1",
+        `sum("size" - 1)`
+    ]) {
+        assert.ok(sql.includes(part), part);
+    }
 });
 
 test("no duplicate or orphan check without a key", () => {
@@ -156,7 +176,7 @@ test("no duplicate or orphan check without a key", () => {
 
 test("partial unique check restricts rows to the predicate", () => {
     const where = `"virtualApiKeys"."kind" = 'user'`;
-    const check = only(
+    const { sql } = pick(
         buildDataChecks([
             plan(
                 "virtualApiKeys",
@@ -166,7 +186,7 @@ test("partial unique check restricts rows to the predicate", () => {
         ]),
         "DUPLICATE_KEY"
     );
-    hasText(check.sql, `AND (${where}) GROUP BY`);
+    assert.ok(sql.includes(`AND (${where}) GROUP BY`), sql);
 });
 
 const family = [
@@ -188,17 +208,22 @@ const family = [
 ];
 
 test("composite foreign key joins on all columns", () => {
-    const check = only(buildDataChecks(family), "ORPHAN");
+    const orphans = buildDataChecks(family).filter(
+        ({ code }) => code === "ORPHAN"
+    );
+    assert.equal(orphans.length, 1);
+    const [check] = orphans;
     assert.equal(check.table, "child");
     assert.equal(check.column, "x, y");
-    hasText(check.sql, `"child"."x" IS NOT NULL AND "child"."y" IS NOT NULL`);
-    hasText(check.sql, `NOT EXISTS (SELECT 1 FROM "parent" AS "_parent"`);
-    hasText(check.sql, `"_parent"."a" = "child"."x" COLLATE BINARY`);
-    // text compares as text, the way the converted value will
-    hasText(
-        check.sql,
+    for (const part of [
+        `"child"."x" IS NOT NULL AND "child"."y" IS NOT NULL`,
+        `NOT EXISTS (SELECT 1 FROM "parent" AS "_parent"`,
+        `"_parent"."a" = "child"."x" COLLATE BINARY`,
+        // text compares as text, the way the converted value will
         `"_parent"."b" = CAST("child"."y" AS TEXT) COLLATE BINARY`
-    );
+    ]) {
+        assert.ok(check.sql.includes(part), part);
+    }
 });
 
 test("no orphan check for a parent that is not copied", () => {
@@ -207,28 +232,33 @@ test("no orphan check for a parent that is not copied", () => {
 });
 
 test("SOURCE_FOREIGN_KEY separates copied columns from the others", () => {
-    const check = only(
+    const { sql } = pick(
         buildDataChecks([plan("t", [column("x", "int4")])]),
         "SOURCE_FOREIGN_KEY"
     );
-    hasText(check.sql, "pragma_foreign_key_check('t')");
-    hasText(check.sql, "pragma_foreign_key_list('t')");
-    hasText(check.sql, `NOT IN ('x')`);
-    hasText(check.sql, "AS n");
-    hasText(check.sql, "AS other");
+    for (const part of [
+        "pragma_foreign_key_check('t')",
+        "pragma_foreign_key_list('t')",
+        `NOT IN ('x')`,
+        "AS n",
+        "AS other"
+    ]) {
+        assert.ok(sql.includes(part), part);
+    }
 });
 
 test("quotes identifiers containing a double quote", () => {
     const checks = buildDataChecks([
         plan(`we"ird's`, [column(`co"l`, "bool")], { primaryKey: [`co"l`] })
     ]);
-    hasText(only(checks, "BAD_BOOLEAN").sql, `FROM "we""ird's" WHERE`);
-    hasText(only(checks, "BAD_BOOLEAN").sql, `"we""ird's"."co""l"`);
-    hasText(only(checks, "DUPLICATE_KEY").sql, `GROUP BY "we""ird's"."co""l"`);
-    hasText(
-        only(checks, "SOURCE_FOREIGN_KEY").sql,
-        `pragma_foreign_key_check('we"ird''s')`
-    );
+    for (const [code, part] of [
+        ["BAD_BOOLEAN", `FROM "we""ird's" WHERE`],
+        ["BAD_BOOLEAN", `"we""ird's"."co""l"`],
+        ["DUPLICATE_KEY", `GROUP BY "we""ird's"."co""l"`],
+        ["SOURCE_FOREIGN_KEY", `pragma_foreign_key_check('we"ird''s')`]
+    ]) {
+        assert.ok(pick(checks, code).sql.includes(part), part);
+    }
 });
 
 function database(answer: (sql: string) => Record<string, unknown>): Database {
@@ -253,15 +283,13 @@ test("excluded rowids are bound, never written into a statement", () => {
         assert.doesNotMatch(check.scan?.condition ?? "", /111111|222222/);
         assert.doesNotMatch(check.scan?.kept ?? "", /111111|222222/);
     }
-    const orphan = only(checks, "ORPHAN");
-    hasText(
-        orphan.sql,
-        `"child"._rowid_ NOT IN (SELECT value FROM json_each(@own))`
-    );
-    hasText(
-        orphan.sql,
+    const orphan = pick(checks, "ORPHAN");
+    for (const part of [
+        `"child"._rowid_ NOT IN (SELECT value FROM json_each(@own))`,
         `"_parent"._rowid_ NOT IN (SELECT value FROM json_each(@parent_0))`
-    );
+    ]) {
+        assert.ok(orphan.sql.includes(part), part);
+    }
     assert.deepEqual(orphan.params, { own: "[222222]", parent_0: "[111111]" });
 });
 

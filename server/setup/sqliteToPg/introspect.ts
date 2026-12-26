@@ -2,7 +2,7 @@
 // the names the database uses, not Drizzle column classes.
 import type { Database } from "better-sqlite3";
 import type { Client } from "pg";
-import type { Catalog, TableMeta } from "./types";
+import { columnKey, type Catalog, type TableMeta } from "./types";
 
 export function quoteIdent(name: string): string {
     return `"${name.replaceAll('"', '""')}"`;
@@ -212,7 +212,7 @@ export function readSqliteSequences(db: Database): Map<string, bigint> {
     return new Map(rows.map(({ name, seq }) => [name, BigInt(seq)]));
 }
 
-// rowCounts is keyed by table, nonNullCounts by "table.column".
+// rowCounts is keyed by table, nonNullCounts by columnKey.
 export function readSourceCounts(
     db: Database,
     catalog: Catalog
@@ -234,7 +234,7 @@ export function readSourceCounts(
             .get() as Record<string, number>;
         rowCounts.set(table.name, row.n);
         table.columns.forEach(({ name }, index) => {
-            nonNullCounts.set(`${table.name}.${name}`, row[`c${index}`]);
+            nonNullCounts.set(columnKey(table.name, name), row[`c${index}`]);
         });
     }
     return { rowCounts, nonNullCounts };

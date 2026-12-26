@@ -11,17 +11,21 @@ export function checkOptionNames(
     acceptLoss: string[]
 ): Finding[] {
     const tables = new Set(sources.map((table) => table.name));
-    // what --accept-loss can name: tables and columns only the source has
+    // what --accept-loss can name: tables and columns only the source has. A
+    // name with a dot is left out, it could be read either way.
     const sourceOnly = new Set<string>();
+    const plain = (name: string) => !name.includes(".");
     for (const source of sources) {
         const other = target.get(source.name);
         if (!other) {
-            sourceOnly.add(source.name);
+            if (plain(source.name)) {
+                sourceOnly.add(source.name);
+            }
             continue;
         }
         const names = new Set(other.columns.map((column) => column.name));
         for (const { name } of source.columns) {
-            if (!names.has(name)) {
+            if (!names.has(name) && plain(source.name) && plain(name)) {
                 sourceOnly.add(`${source.name}.${name}`);
             }
         }

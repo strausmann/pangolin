@@ -9,7 +9,7 @@ import {
     readSqliteSequences,
     readTargetCounts
 } from "./introspect";
-import type { Catalog, TableMeta } from "./types";
+import { columnKey, type Catalog, type TableMeta } from "./types";
 
 type Row = Record<string, unknown>;
 type Answer = (sql: string, parameter?: string) => Row[];
@@ -180,9 +180,9 @@ test("source counts land on their own table and column", () => {
     assert.deepEqual(
         [...nonNullCounts],
         [
-            ["a.id", 7],
-            ['a.we"ird', 5],
-            ['b"c.id', 1]
+            [columnKey("a", "id"), 7],
+            [columnKey("a", 'we"ird'), 5],
+            [columnKey('b"c', "id"), 1]
         ]
     );
     assert.match(

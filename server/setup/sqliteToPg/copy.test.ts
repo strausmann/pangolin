@@ -12,6 +12,7 @@ import {
 import { loadDrizzleCatalog } from "./catalog";
 import type { TableCopyPlan } from "./preflight";
 import { columnKinds } from "./typePairs";
+import { columnKey } from "./types";
 
 const plan: TableCopyPlan = {
     table: "resources",
@@ -443,7 +444,7 @@ test("every real column of the target is float4", () => {
     for (const table of pg.values()) {
         for (const { name, type } of table.columns) {
             const isFloat = /Real|Double|Numeric|Decimal/.test(type);
-            if (isFloat || kinds.get(`${table.name}.${name}`) === "real") {
+            if (isFloat || kinds.get(columnKey(table.name, name)) === "real") {
                 assert.equal(type, "PgReal", `${table.name}.${name}`);
                 seen++;
             }

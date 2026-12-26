@@ -1,4 +1,4 @@
-import type { Catalog, ColumnKind } from "./types";
+import { columnKey, type Catalog, type ColumnKind } from "./types";
 
 // Drizzle column classes, "PostgreSQL>SQLite", and how a value is converted.
 const TYPE_PAIRS: Record<string, ColumnKind> = {
@@ -39,14 +39,13 @@ export function columnKinds(
             if (!match) {
                 continue;
             }
-            const key = `${table.name}.${column.name}`;
             const kind = resolveKind(column.type, match.type);
             if (!kind) {
                 throw new Error(
-                    `${key}: ${unmappedPair(column.type, match.type)}`
+                    `${table.name}.${column.name}: ${unmappedPair(column.type, match.type)}`
                 );
             }
-            kinds.set(key, kind);
+            kinds.set(columnKey(table.name, column.name), kind);
         }
     }
     return kinds;

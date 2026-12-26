@@ -1,5 +1,11 @@
 export type Dialect = "pg" | "sqlite";
 
+// Key of a column in a map. A dot is legal in an identifier, so "table.column"
+// would let a column and a table share one key.
+export function columnKey(table: string, column: string): string {
+    return JSON.stringify([table, column]);
+}
+
 export type ColumnMeta = {
     name: string;
     type: string;
@@ -58,6 +64,7 @@ export const ERROR_CODES = [
     "TRUNCATE_BLOCKED",
     // loss rule
     "DATA_LOSS",
+    "DOTTED_NAME",
     "SKIPPED_PARENT",
     "UNKNOWN_OPTION_NAME",
     // data

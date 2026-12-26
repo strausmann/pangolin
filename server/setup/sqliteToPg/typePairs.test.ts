@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { columnKinds, resolveKind } from "./typePairs";
-import type { Catalog } from "./types";
+import { columnKey, type Catalog } from "./types";
 
 test("maps boolean to bool", () => {
     assert.equal(resolveKind("PgBoolean", "SQLiteBoolean"), "bool");
@@ -55,7 +55,10 @@ test("keys column kinds by table and column, shared columns only", () => {
         ["pgOnly", "PgTimestamp"]
     ]);
     const sqlite = catalog("a", [["flag", "SQLiteBoolean"]]);
-    assert.deepEqual([...columnKinds(pg, sqlite)], [["a.flag", "bool"]]);
+    assert.deepEqual(
+        [...columnKinds(pg, sqlite)],
+        [[columnKey("a", "flag"), "bool"]]
+    );
 });
 
 test("throws for a shared column with an unregistered pair", () => {

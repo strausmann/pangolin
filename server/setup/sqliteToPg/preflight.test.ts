@@ -8,6 +8,7 @@ import {
     type Finding
 } from "./preflight";
 import {
+    columnKey,
     ERROR_CODES,
     type Catalog,
     type ColumnKind,
@@ -87,12 +88,12 @@ function input(
     for (const entry of overrides.sqliteLive.values()) {
         rowCounts.set(entry.name, 0);
         for (const { name } of entry.columns) {
-            nonNullCounts.set(`${entry.name}.${name}`, 0);
+            nonNullCounts.set(columnKey(entry.name, name), 0);
         }
     }
     for (const entry of overrides.pgLive.values()) {
         for (const { name } of entry.columns) {
-            kinds.set(`${entry.name}.${name}`, "text");
+            kinds.set(columnKey(entry.name, name), "text");
         }
     }
     return {
@@ -448,8 +449,8 @@ const extraColumn = (rows: number, acceptLoss: string[] = []) =>
             sqliteLive: catalog(live("a", "id", "old")),
             rowCounts: new Map([["a", 5]]),
             nonNullCounts: new Map([
-                ["a.id", 5],
-                ["a.old", rows]
+                [columnKey("a", "id"), 5],
+                [columnKey("a", "old"), rows]
             ]),
             acceptLoss
         })
@@ -553,6 +554,76 @@ test("accept-loss by table covers a source-only table", () => {
     ]);
 });
 
+test("a column and a table that read like each other keep their counts", () => {
+    const { findings } = planCopy(
+        input({
+            pgLive: catalog(live("a", "id")),
+            sqliteLive: catalog(live("a", "id", "x.y"), live("a.x", "y")),
+            rowCounts: new Map([
+                ["a", 1],
+                ["a.x", 0]
+            ]),
+            nonNullCounts: new Map([
+                [columnKey("a", "id"), 1],
+                [columnKey("a", "x.y"), 1],
+                [columnKey("a.x", "y"), 0]
+            ])
+        })
+    );
+    const loss = findings.filter(({ code }) => code === "DATA_LOSS");
+    assert.deepEqual(
+        loss.map(({ table, column, count }) => [table, column, count]),
+        [["a", "x.y", 1]]
+    );
+});
+
+test("a dot in a source table or column name is an error", () => {
+    const { findings } = planCopy(
+        input({
+            pgLive: catalog(live("a", "id")),
+            sqliteLive: catalog(live("a", "id", "x.y"), live("b.c", "d")),
+            skipTables: ["b.c"]
+        })
+    );
+    assert.deepEqual(
+        codes(findings).filter(({ code }) => code === "DOTTED_NAME"),
+        [
+            {
+                code: "DOTTED_NAME",
+                severity: "error",
+                table: "a",
+                column: "x.y"
+            },
+            { code: "DOTTED_NAME", severity: "error", table: "b.c" }
+        ]
+    );
+});
+
+test("accept-loss of table.column does not accept a table of that name", () => {
+    const { findings } = planCopy(
+        input({
+            pgLive: catalog(live("sites", "id")),
+            sqliteLive: catalog(
+                live("sites", "id"),
+                live("sites.networkId", "v")
+            ),
+            rowCounts: new Map([
+                ["sites", 0],
+                ["sites.networkId", 2]
+            ]),
+            acceptLoss: ["sites.networkId"]
+        })
+    );
+    assert.deepEqual(
+        findings.map(({ code, severity }) => [code, severity]),
+        [
+            ["DATA_LOSS", "error"],
+            ["DOTTED_NAME", "error"],
+            ["UNKNOWN_OPTION_NAME", "error"]
+        ]
+    );
+});
+
 const skipParent = (references: number, skipTables: string[]) => {
     const child = {
         ...live("child", "parentId"),
@@ -571,7 +642,9 @@ const skipParent = (references: number, skipTables: string[]) => {
                 ["child", 4],
                 ["parent", 4]
             ]),
-            nonNullCounts: new Map([["child.parentId", references]]),
+            nonNullCounts: new Map([
+                [columnKey("child", "parentId"), references]
+            ]),
             skipTables
         })
     );
@@ -620,8 +693,8 @@ test("a skipped composite parent is counted as an upper bound", () => {
                 live("parent", "a", "b")
             ),
             nonNullCounts: new Map([
-                ["child.a", 5],
-                ["child.b", 3]
+                [columnKey("child", "a"), 5],
+                [columnKey("child", "b"), 3]
             ]),
             skipTables: ["parent"]
         })
@@ -639,7 +712,7 @@ test("a missing count or column kind stops the plan", () => {
     };
     assert.throws(
         () => planCopy(input({ ...tables, nonNullCounts: new Map() })),
-        /no count for a\.old/
+        /no count for \["a","old"\]/
     );
     assert.throws(
         () =>
@@ -700,6 +773,7 @@ test("ERROR_CODES holds the codes of the whole tool once", () => {
             "BAD_REAL",
             "BAD_TEXT",
             "DATA_LOSS",
+            "DOTTED_NAME",
             "DUPLICATE_KEY",
             "EXTRA_COLUMN",
             "EXTRA_TABLE",

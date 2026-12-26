@@ -5,14 +5,15 @@ import type { Database } from "better-sqlite3";
 import semver from "semver";
 import { checkOptionNames } from "./optionNames";
 import { topologicalOrder } from "./order";
-import type {
-    Catalog,
-    ColumnKind,
-    ColumnMeta,
-    Dialect,
-    ForeignKeyMeta,
-    TableMeta,
-    UniqueMeta
+import {
+    columnKey,
+    type Catalog,
+    type ColumnKind,
+    type ColumnMeta,
+    type Dialect,
+    type ForeignKeyMeta,
+    type TableMeta,
+    type UniqueMeta
 } from "./types";
 
 export type Finding = {
@@ -145,6 +146,10 @@ function checkColumn(
 
 function sameColumns(left: string[], right: string[]): boolean {
     return [...left].sort().join() === [...right].sort().join();
+}
+
+function isDotted(name: string): boolean {
+    return name.includes(".");
 }
 
 // Columns and being partial only: PostgreSQL rewrites the predicate text.
@@ -299,6 +304,39 @@ function countOf(counts: Map<string, number>, key: string): number {
     return count;
 }
 
+// The options name a column as table.column, so a dot inside a name would make
+// them ambiguous. Pangolin has no such name.
+function checkDottedNames(source: Catalog): Finding[] {
+    const findings: Finding[] = [];
+    for (const { name: table, columns } of source.values()) {
+        if (isIgnored(table)) {
+            continue;
+        }
+        if (isDotted(table)) {
+            findings.push(
+                finding(
+                    "DOTTED_NAME",
+                    "error",
+                    table,
+                    `table ${table} has a dot in its name: rename or drop it in a copy of the source`
+                )
+            );
+        }
+        for (const column of columns.map(({ name }) => name).filter(isDotted)) {
+            findings.push(
+                finding(
+                    "DOTTED_NAME",
+                    "error",
+                    table,
+                    `column ${column} of ${table} has a dot in its name: rename or drop it in a copy of the source`,
+                    { column }
+                )
+            );
+        }
+    }
+    return findings;
+}
+
 export function planCopy(input: {
     pgExpected: Catalog;
     pgLive: Catalog;
@@ -331,15 +369,17 @@ export function planCopy(input: {
             );
             return;
         }
-        // strict: a table name does not accept the columns of that table
-        const isAccepted = accepted.has(name);
+        // strict: a table name does not accept the columns of that table. A
+        // name with a dot could be read either way, so it is never accepted.
+        const dotted = isDotted(table) || isDotted(column ?? "");
+        const isAccepted = !dotted && accepted.has(name);
         findings.push(
             finding(
                 "DATA_LOSS",
                 isAccepted ? "warning" : "error",
                 table,
                 `${name} is only in the source and holds ${count} values that are not copied` +
-                    (isAccepted ? "" : ` (--accept-loss ${name})`),
+                    (isAccepted || dotted ? "" : ` (--accept-loss ${name})`),
                 { ...extra, count }
             )
         );
@@ -371,13 +411,14 @@ export function planCopy(input: {
         const names = new Set(target.columns.map((column) => column.name));
         for (const { name } of source.columns) {
             if (!names.has(name)) {
-                const count = countOf(nonNullCounts, `${table}.${name}`);
+                const count = countOf(nonNullCounts, columnKey(table, name));
                 leftBehind(count, table, name);
             }
         }
     }
 
     findings.push(
+        ...checkDottedNames(sqliteLive),
         ...checkOptionNames(
             [...sqliteLive.values()].filter((table) => !isIgnored(table.name)),
             pgLive,
@@ -397,7 +438,7 @@ export function planCopy(input: {
         const columns = target.columns
             .filter((column) => inSource.has(column.name))
             .map(({ name, notNull, maxLength }) => {
-                const kind = kinds.get(`${table}.${name}`);
+                const kind = kinds.get(columnKey(table, name));
                 if (!kind) {
                     throw new Error(`no column kind for ${table}.${name}`);
                 }
@@ -423,7 +464,7 @@ export function planCopy(input: {
             const bound = key.columns.length > 1 ? "up to " : "";
             const count = Math.min(
                 ...key.columns.map((name) =>
-                    countOf(nonNullCounts, `${table}.${name}`)
+                    countOf(nonNullCounts, columnKey(table, name))
                 )
             );
             if (count > 0) {

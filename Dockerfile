@@ -18,6 +18,14 @@ COPY . .
 
 ARG BUILD=oss
 ARG DATABASE=sqlite
+# The release workflow writes the version into consts.ts before it builds. A
+# build outside of it can name the version here; without it nothing changes.
+ARG APP_VERSION=""
+
+RUN if [ -n "$APP_VERSION" ]; then \
+      sed -i "s/export const APP_VERSION = \".*\";/export const APP_VERSION = \"$APP_VERSION\";/" server/lib/consts.ts && \
+      grep -qF "APP_VERSION = \"$APP_VERSION\";" server/lib/consts.ts; \
+    fi
 
 RUN if [ "$BUILD" = "oss" ]; then rm -rf server/private; fi && \
     npm run set:$DATABASE && \

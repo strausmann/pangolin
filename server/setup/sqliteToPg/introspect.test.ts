@@ -192,6 +192,22 @@ test("source counts land on their own table and column", () => {
     assert.match(statements[1], /FROM "b""c"/);
 });
 
+test("only the rows of a skipped table are counted", () => {
+    const statements: string[] = [];
+    const db = source((sql) => {
+        statements.push(sql);
+        return [{ n: 3, c0: 3 }];
+    });
+    const { rowCounts, nonNullCounts } = readSourceCounts(
+        db,
+        tables({ log: ["id", "payload"] }),
+        ["log"]
+    );
+    assert.deepEqual([...rowCounts], [["log", 3]]);
+    assert.deepEqual([...nonNullCounts], []);
+    assert.match(statements[0], /^SELECT count\(\*\) AS n\s+FROM "log"$/);
+});
+
 function target(answer: (sql: string) => Row[]): Client {
     return {
         query: async (sql: string) => ({ rows: answer(sql) })

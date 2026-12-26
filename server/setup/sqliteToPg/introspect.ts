@@ -213,9 +213,12 @@ export function readSqliteSequences(db: Database): Map<string, bigint> {
 }
 
 // rowCounts is keyed by table, nonNullCounts by columnKey.
+// Of a table in rowsOnly only the rows are counted: a skipped log can be large,
+// and nothing asks for its columns.
 export function readSourceCounts(
     db: Database,
-    catalog: Catalog
+    catalog: Catalog,
+    rowsOnly: string[] = []
 ): {
     rowCounts: Map<string, number>;
     nonNullCounts: Map<string, number>;
@@ -223,7 +226,8 @@ export function readSourceCounts(
     const rowCounts = new Map<string, number>();
     const nonNullCounts = new Map<string, number>();
     for (const table of catalog.values()) {
-        const selected = table.columns.map(
+        const columns = rowsOnly.includes(table.name) ? [] : table.columns;
+        const selected = columns.map(
             ({ name }, index) => `count(${quoteIdent(name)}) AS c${index}`
         );
         const row = db
@@ -233,7 +237,7 @@ export function readSourceCounts(
             )
             .get() as Record<string, number>;
         rowCounts.set(table.name, row.n);
-        table.columns.forEach(({ name }, index) => {
+        columns.forEach(({ name }, index) => {
             nonNullCounts.set(columnKey(table.name, name), row[`c${index}`]);
         });
     }

@@ -169,7 +169,11 @@ async function check(
 
     run.step = "checking the data";
     run.out("checking the data");
-    const { rowCounts, nonNullCounts } = readSourceCounts(db, sqliteLive);
+    const { rowCounts, nonNullCounts } = readSourceCounts(
+        db,
+        sqliteLive,
+        options.skipTables
+    );
     await pause(run.signal);
     const planned = planCopy({
         pgExpected,

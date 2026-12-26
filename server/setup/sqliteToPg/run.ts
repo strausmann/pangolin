@@ -135,11 +135,15 @@ function targetFindings(
 
 // PostgreSQL writes a rejected row into its own log: "DETAIL: Failing row
 // contains (...)". Above the level of an error it logs neither that nor the
-// statement. Only a superuser may set this, the run does not depend on it.
+// statement. A FATAL on this session, such as a termination, is still logged:
+// only PANIC keeps the statement off it, and no bound batch goes with an error.
+// Any user may set the last, the others take a superuser; the run does not
+// depend on them.
 async function keepRowsOutOfServerLog(run: Run, client: Client): Promise<void> {
+    await client.query("SET log_parameter_max_length_on_error = 0");
     try {
         await client.query("SET log_min_messages = fatal");
-        await client.query("SET log_min_error_statement = fatal");
+        await client.query("SET log_min_error_statement = panic");
     } catch (error) {
         if ((error as { code?: unknown }).code !== "42501") {
             throw error;

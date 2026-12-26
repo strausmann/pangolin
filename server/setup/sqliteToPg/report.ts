@@ -17,17 +17,19 @@ const LEFT_OUT = [
     "SOURCE_ONLY_TABLE"
 ];
 
-// C0, DEL and C1: a terminal acts on them
-const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
+// C0, DEL and C1: a terminal acts on them. The line and paragraph separators
+// start a line in a viewer, the direction marks reorder what follows.
+const CONTROL =
+    /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
 
-// Names come from the source file. Shown as \xNN, one in a name cannot move the
-// cursor or start a line of its own.
+// Names come from the source file. Shown as \xNN or \uNNNN, one in a name
+// cannot move the cursor or start a line of its own.
 export function printable(text: string): string {
-    return text.replace(
-        CONTROL,
-        (character) =>
-            `\\x${character.charCodeAt(0).toString(16).padStart(2, "0")}`
-    );
+    return text.replace(CONTROL, (character) => {
+        const code = character.charCodeAt(0);
+        const digits = code.toString(16);
+        return code > 0xff ? `\\u${digits}` : `\\x${digits.padStart(2, "0")}`;
+    });
 }
 
 // Errors first, otherwise in the order they were found.

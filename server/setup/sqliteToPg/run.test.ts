@@ -899,9 +899,10 @@ test("the server log is told to keep no row before anything is sent", async (t) 
     capture(t);
     const { deps, statements } = fakes({ source: { orgs: 1 }, target: {} });
     assert.equal(await runMigration(options, deps), 0);
-    assert.deepEqual(statements.slice(0, 2), [
+    assert.deepEqual(statements.slice(0, 3), [
+        "SET log_parameter_max_length_on_error = 0",
         "SET log_min_messages = fatal",
-        "SET log_min_error_statement = fatal"
+        "SET log_min_error_statement = panic"
     ]);
 });
 
@@ -917,6 +918,8 @@ test("without the right to set it, the run goes on and says what follows", async
     assert.equal(await runMigration(options, deps), 0);
     const warnings = lines.filter((line) => line.includes("server log"));
     assert.equal(warnings.length, 1);
+    // any user may keep the parameters out, so that is tried first
+    assert.equal(statements[0], "SET log_parameter_max_length_on_error = 0");
     assert.ok(statements.includes("SET search_path = public"));
 });
 

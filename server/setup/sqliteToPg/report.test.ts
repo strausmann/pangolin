@@ -72,9 +72,12 @@ test("an error finding makes the report fail although the counts match", () => {
     assert.match(report.text, /sites: 0 rows inserted/);
 });
 
-// a name from a tampered source: clear the screen, then a line of its own
-const FORGED = "t\u001b[2J\r\nall 90 tables match\u009b\u007f\u0000";
-const MASKED = "t\\x1b[2J\\x0d\\x0aall 90 tables match\\x9b\\x7f\\x00";
+// a name from a tampered source: clear the screen, then a line of its own, then
+// line separators and marks that reorder the text
+const FORGED =
+    "t\u001b[2J\r\nall 90 tables match\u009b\u007f\u0000\u2028\u2029\u202a\u202e\u2066\u2069";
+const MASKED =
+    "t\\x1b[2J\\x0d\\x0aall 90 tables match\\x9b\\x7f\\x00\\u2028\\u2029\\u202a\\u202e\\u2066\\u2069";
 
 test("control characters are shown, not written to the terminal", () => {
     assert.equal(
